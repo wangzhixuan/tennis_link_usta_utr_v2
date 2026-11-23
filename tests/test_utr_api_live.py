@@ -316,6 +316,7 @@ for (label, response_data), exp in zip(formats, expected_counts):
         resp.status_code = 200
         resp.json.return_value = response_data
         mock_get.return_value = resp
+        scraper._match_cache.clear()
         matches = scraper.get_player_matches("1")
         assert isinstance(matches, list), f"{label}: should always return a list"
         assert len(matches) == exp, f"{label}: expected {exp} opponents, got {len(matches)}"
@@ -330,6 +331,7 @@ with patch('scripts.service.utr_scraper.requests.get') as mock_get:
     resp = MagicMock()
     resp.status_code = 500
     mock_get.return_value = resp
+    scraper._match_cache.clear()
     assert scraper.get_player_matches("1") == []
     print("  HTTP error returns empty list: PASSED")
 

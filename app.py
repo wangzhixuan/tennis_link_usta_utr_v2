@@ -10,7 +10,10 @@ import streamlit as st
 
 from scripts.service.render import (build_results_html, short_ranking_label,
                             tournament_header_html, format_duration,
-                            order_checked_events)
+                            order_checked_events, checked_event_label,
+                            ranking_selection_mode, selection_cutoff,
+                            selected_by_ranking, flight_assignments,
+                            split_withdrawn)
 from scripts.service.tournament_finder import (JUNIOR_LEVELS, search_tournaments,
                                        fetch_tournament_events, event_tooltip,
                                        tournament_sort_key)
@@ -24,7 +27,7 @@ from scripts.service.matcher import (PlayerMatcher, WTN_UTR_INTERCEPT, WTN_UTR_S
                              WTN_UTR_RESID_SD, RATING_MIN_COMPATIBILITY)
 from scripts.service.db import (get_connection, save_mapping, save_usta_player_history,
                         save_utr_player_history, count_mappings, get_checked_events,
-                        get_checked_event, save_checked_event)
+                        get_checked_event, save_checked_event, dedupe_checked_events)
 
 st.set_page_config(page_title="TennisLink", layout="wide", initial_sidebar_state="expanded")
 
@@ -409,8 +412,30 @@ def render_rating_band_chart():
             st.scatter_chart(sample, x="wtn", y="utr")
 
 
-def render_results_table(display_df, col_order, ranking_label):
-    st.html(build_results_html(display_df, col_order, ranking_label))
+def _theme_is_dark():
+    try:
+        theme = getattr(st.context, "theme", None)
+        theme_type = getattr(theme, "type", None)
+        if theme_type is None and theme is not None:
+            try:
+                theme_type = theme.get("type")
+            except Exception:
+                pass
+        if theme_type:
+            return str(theme_type).lower() == "dark"
+    except Exception:
+        pass
+    try:
+        return str(st.get_option("theme.base") or "").lower() == "dark"
+    except Exception:
+        return False
+
+
+def render_results_table(display_df, col_order, ranking_label,
+                         cutoff_ids=None, cutoff_after=None, flight_ids=None):
+    st.html(build_results_html(display_df, col_order, ranking_label,
+                               cutoff_ids=cutoff_ids, cutoff_after=cutoff_after,
+                               flight_ids=flight_ids, dark=_theme_is_dark()))
 
 
 def render_players_form():
@@ -465,7 +490,8 @@ def render_players_form():
 
 
 def render_results_panel(df, fname, ranking_label, key_prefix, out_path=None,
-                         on_refresh=None, on_correct=None):
+                         on_refresh=None, on_correct=None,
+                         player_selection=None, draw_limit=None, flighted=False):
     """Shared results view: toolbar, sortable pinned table, downloads, correction."""
     if on_refresh:
         c_ref, c_tsv, c_xlsx, _ = st.columns([1.5, 1, 1, 5])
@@ -509,6 +535,24 @@ def render_results_panel(df, fname, ranking_label, key_prefix, out_path=None,
         if col in display_df.columns:
             display_df[col] = display_df[col].replace("N/A", None)
 
+    eligible_df, withdrawn_count = split_withdrawn(display_df)
+    show_withdrawn = False
+    if withdrawn_count:
+        show_withdrawn = st.checkbox(
+            f"Show withdrawn ({withdrawn_count})", value=False,
+            key=f"{key_prefix}_show_withdrawn")
+    display_df = display_df if show_withdrawn else eligible_df
+
+    flight_map, flight_sizes = {}, []
+    selected_ids = set()
+    show_flights = False
+    if flighted:
+        selected_ids, _, _ = selected_by_ranking(
+            eligible_df, ranking_label, player_selection, draw_limit)
+        if selected_ids:
+            flight_map, flight_sizes = flight_assignments(eligible_df, selected_ids)
+            show_flights = bool(flight_map)
+
     def _fmt_ts(val):
         if val and val != "N/A":
             try:
@@ -537,10 +581,20 @@ def render_results_panel(df, fname, ranking_label, key_prefix, out_path=None,
         sort_options = ["Player Name"]
 
     s_col, o_col = st.columns([1, 1])
-    sort_choice = s_col.selectbox("Sort by", sort_options, index=0,
+    selection_mode = ranking_selection_mode(player_selection)
+    if show_flights and "WTN" in sort_options:
+        default_sort = "WTN"
+        default_order = 1
+    else:
+        default_sort = (ranking_label if (selection_mode and ranking_label in sort_options)
+                        else sort_options[0])
+        default_order = (1 if (selection_mode == "asc" and default_sort == ranking_label)
+                         else 0)
+    sort_choice = s_col.selectbox("Sort by", sort_options,
+                                  index=sort_options.index(default_sort),
                                   key=f"{key_prefix}_sort")
-    order = o_col.radio("Order", ["Descending", "Ascending"], horizontal=True,
-                        key=f"{key_prefix}_order")
+    order = o_col.radio("Order", ["Descending", "Ascending"], index=default_order,
+                        horizontal=True, key=f"{key_prefix}_order")
     ascending = order == "Ascending"
     st.caption("The **#** column is pinned left and numbered 1..N for the current **Sort by** order.")
 
@@ -557,6 +611,39 @@ def render_results_panel(df, fname, ranking_label, key_prefix, out_path=None,
     display_df = display_df.reset_index(drop=True)
     display_df.insert(0, "#", display_df.index + 1)
 
+    cutoff_ids, cutoff_after, cutoff_count, cutoff_limit = None, None, 0, 0
+    if show_flights:
+        st.caption(
+            "Provisional flights (WTN ascending): Flight 1 (blue) = lowest WTN · "
+            "Flight 2 (green) = middle · Flight 3 (orange) = highest WTN · "
+            "Grey = outside the ranking cutoff or withdrawn."
+        )
+        if len(selected_ids) % 3 != 0:
+            sizes = " / ".join(str(s) for s in flight_sizes if s)
+            total = sum(flight_sizes)
+            st.info(
+                f"Provisional flighting: {total} selected players is not "
+                f"divisible by 3; flights are split {sizes}. Higher flights receive "
+                f"the extra player(s)."
+            )
+    else:
+        if show_withdrawn:
+            cutoff_ids, _, cutoff_limit = selected_by_ranking(
+                eligible_df, ranking_label, player_selection, draw_limit)
+            cutoff_count = len(cutoff_ids)
+            cutoff_after = None
+        else:
+            cutoff_ids, cutoff_after, cutoff_count, cutoff_limit = selection_cutoff(
+                display_df, ranking_label, player_selection, draw_limit,
+                sort_choice=sort_choice, ascending=ascending,
+            )
+        if cutoff_ids:
+            order_word = "lowest" if selection_mode == "asc" else "highest"
+            st.caption(
+                f"Provisional cutoff: {cutoff_count} of {cutoff_limit} by ranking points "
+                f"({order_word} first). Shaded rows are currently in; the cutoff is temporary."
+            )
+
     base_order = ["#", "Player Name"]
     if "New" in display_df.columns:
         base_order.append("New")
@@ -569,7 +656,9 @@ def render_results_panel(df, fname, ranking_label, key_prefix, out_path=None,
     base_order += ["Profile Updated", "UTR", "UTR Updated",
                    "Hometown", "USTA Profile", "UTR Profile"]
 
-    render_results_table(display_df, base_order, ranking_label)
+    render_results_table(display_df, base_order, ranking_label,
+                         cutoff_ids, cutoff_after,
+                         flight_ids=flight_map if show_flights else None)
 
     if on_correct is not None:
         st.divider()
@@ -656,12 +745,16 @@ def render_event_result(res, item):
         res["df"], res.get("fname", "report.tsv"), res["ranking_label"],
         key_prefix=f"finder_{item['key_slug']}", out_path=res.get("out_path"),
         on_refresh=None, on_correct=_correct,
+        player_selection=res.get("player_selection"),
+        draw_limit=res.get("draw_limit"),
+        flighted=res.get("flighted", False),
     )
 
 
 def render_checked_events_panel():
     """One unified history stream (event checks + tournament runs), date-sorted."""
     try:
+        dedupe_checked_events()
         events = get_checked_events()
     except Exception:
         return
@@ -678,13 +771,7 @@ def render_checked_events_panel():
 
         labels = {}
         for e in ordered:
-            day = (e.get("event_date") or "no date")[:10]
-            checked = (e.get("last_checked") or "")[:10]
-            kind = "Event" if e.get("event_id") else "Tournament"
-            label = (f"[{kind}] {day} · {e.get('tournament_name') or e.get('tournament_id')} — "
-                     f"{e.get('event_label') or e.get('event_id')} "
-                     f"(checked {checked}, {e.get('player_count')} players)")
-            labels[label] = e
+            labels[checked_event_label(e)] = e
 
         chosen = st.multiselect("Select checks to re-run", list(labels.keys()),
                                 key="finder_history_select")
@@ -1048,6 +1135,9 @@ if st.session_state._run_pending:
                 "out_path": res["out_path"],
                 "usta_ids": res["df"]["USTA ID"].tolist(),
                 "ranking_label": res["ranking_label"],
+                "player_selection": res.get("player_selection"),
+                "draw_limit": res.get("draw_limit"),
+                "flighted": res.get("flighted", False),
             }
             st.session_state._active_tab = "🎾 Tournament Players"
             st.rerun()
@@ -1112,6 +1202,9 @@ if (st.session_state._active_tab == TAB_TOURNAMENT
         _run["df"], _run["fname"], _run.get("ranking_label", "Rank Pts"),
         "players", out_path=_run.get("out_path"),
         on_refresh=_players_refresh, on_correct=_players_correct,
+        player_selection=_run.get("player_selection"),
+        draw_limit=_run.get("draw_limit"),
+        flighted=_run.get("flighted", False),
     )
 elif st.session_state._active_tab == TAB_TOURNAMENT:
     st.info("No tournament loaded yet. Enter a tournament above and click **Run**.")

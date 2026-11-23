@@ -88,7 +88,7 @@ query GetTournament($id: UUID!, $previewMode: Boolean) {
         gender
         ratingCategory { ratingCategoryType ratingType value }
       }
-      formatConfiguration { drawSize eventFormat }
+      formatConfiguration { drawSize entriesLimit eventFormat selectionProcess }
     }
   }
 }

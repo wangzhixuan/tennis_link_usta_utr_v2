@@ -83,12 +83,75 @@ print("  player_mappings: CRUD = PASSED")
 print("  PASSED")
 
 # 4. Verify requirements.txt packages are importable
-print("\n[4/4] Testing third-party imports...")
+print("\n[4/5] Testing third-party imports...")
 import pandas
 import openpyxl
 import dotenv
 import requests
 print("  All packages import successfully!")
+print("  PASSED")
+
+# 5. Checked-event dedup by (tournament id, normalized event label)
+print("\n[5/5] Testing checked-event dedup...")
+from scripts.service.db import (save_checked_event, get_checked_events,
+                                dedupe_checked_events)
+
+div_g14 = {"gender": "GIRLS", "ageCategory": {"todsCode": "U14"}}
+r1 = [{"usta_id": "1", "name": "Alice", "status": "Accepted"}]
+r2 = r1 + [{"usta_id": "2", "name": "Bob", "status": "Alternate"}]
+tid = "AAAAAAAA-1111-2222-3333-444444444444"
+
+# event-level first, then division-level (mixed case) -> one row, event id kept
+save_checked_event(f"{tid}:E1", tid, "E1", "Cup", "Singles Girls U14",
+                   "Level 6", div_g14, r1, event_date="2026-12-01",
+                   checked_at="2026-12-01T10:00:00")
+save_checked_event(f"{tid.lower()}:division:Singles Girls U14", tid.lower(), None,
+                   "Cup", "Singles Girls U14", None, {}, r2,
+                   event_date="2026-12-01", checked_at="2026-12-01T11:00:00")
+rows = [e for e in get_checked_events() if e["tournament_id"].upper() == tid]
+assert len(rows) == 1, rows
+assert rows[0]["event_id"] == "E1"
+assert rows[0]["player_count"] == 2
+assert rows[0]["division"].get("gender") == "GIRLS"
+
+# division-level first, then event-level -> canonical event key
+tid2 = "BBBBBBBB-1111-2222-3333-444444444444"
+save_checked_event(f"{tid2}:division:Singles Boys U12", tid2, None,
+                   "Cup Two", "Singles Boys U12", None, {}, r1,
+                   event_date="2026-12-02", checked_at="2026-12-02T09:00:00")
+save_checked_event(f"{tid2}:E2", tid2, "E2", "Cup Two", "Singles Boys U12",
+                   "Level 5", {"gender": "BOYS",
+                               "ageCategory": {"todsCode": "U12"}},
+                   r2, event_date="2026-12-02", checked_at="2026-12-02T10:00:00")
+rows = [e for e in get_checked_events() if e["tournament_id"].upper() == tid2]
+assert len(rows) == 1, rows
+assert rows[0]["event_id"] == "E2"
+assert rows[0]["event_key"] == f"{tid2}:E2", rows[0]["event_key"]
+
+# legacy duplicates inserted directly still collapse, keeping the event id
+tid3 = "CCCCCCCC-1111-2222-3333-444444444444"
+with db.get_connection() as conn:
+    conn.execute(
+        "INSERT INTO checked_events (event_key, tournament_id, event_id, "
+        "tournament_name, event_label, level, event_date, division_json, "
+        "last_checked, player_count, roster_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (f"{tid3.lower()}:E3", tid3.lower(), "E3", "Cup Three",
+         "Singles Girls U14", None, "2026-12-03", json.dumps(div_g14),
+         "2026-12-03T10:00:00", 1, json.dumps(r1)))
+    conn.execute(
+        "INSERT INTO checked_events (event_key, tournament_id, event_id, "
+        "tournament_name, event_label, level, event_date, division_json, "
+        "last_checked, player_count, roster_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (f"{tid3}:division:Singles Girls U14", tid3, None, "Cup Three",
+         "Singles Girls U14", None, "2026-12-03", json.dumps(div_g14),
+         "2026-12-03T12:00:00", 2, json.dumps(r2)))
+    conn.commit()
+
+removed = dedupe_checked_events()
+rows = [e for e in get_checked_events() if e["tournament_id"].upper() == tid3]
+assert removed >= 1 and len(rows) == 1, (removed, rows)
+assert rows[0]["event_id"] == "E3"
+assert rows[0]["player_count"] == 2
 print("  PASSED")
 
 # Cleanup test DB - force close all connections

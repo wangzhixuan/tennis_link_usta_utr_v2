@@ -44,6 +44,11 @@ WTN_UTR_RESID_SD = 0.70
 # threshold is used by the UI to draw the "plausible band" in the WTN<->UTR chart.
 RATING_MIN_COMPATIBILITY = 0.05
 
+# UTR's public endpoints are aggressively rate-limited. Avoid re-fetching profiles
+# for every same-name candidate, and only deep-check the best few with match history.
+MAX_CANDIDATE_PROFILE_FETCHES = 3
+MAX_CIRCLE_CANDIDATES = 3
+
 
 class PlayerMatcher:
     def __init__(self, utr_scraper: UTRScraper):
@@ -254,7 +259,19 @@ class PlayerMatcher:
             logger.warning(f"No UTR candidates found for player: {usta_name}")
             return None
 
+        # Most promising name+location candidates first so the profile-fetch budget
+        # is spent on the likely matches.
+        candidates.sort(
+            key=lambda c: (
+                self.name_similarity(usta_name, c.get("name") or "") * 0.6
+                + self.location_score(hometown_city, hometown_state,
+                                      c.get("city"), c.get("state")) * 0.4
+            ),
+            reverse=True,
+        )
+
         scored_candidates = []
+        profile_fetches = 0
         for cand in candidates:
             if str(cand.get("utr_id")) in excluded:
                 continue
@@ -266,16 +283,23 @@ class PlayerMatcher:
                 continue
 
             # 2. Resolve a usable UTR rating. Search results often report 0.0 for
-            # unrated players; try the profile once, otherwise skip the candidate
-            # (we don't want to link players to a 0-rating profile).
+            # unrated players. Use the local profile cache first; only fetch a
+            # limited number of candidate profiles to avoid burning the UTR quota.
             try:
                 cand_utr_f = float(cand.get("utr_singles")) if cand.get("utr_singles") is not None else None
             except (TypeError, ValueError):
                 cand_utr_f = None
             if cand_utr_f is None or cand_utr_f <= 0:
-                try:
-                    prof = self.utr_scraper.get_player_profile(cand["utr_id"])
-                except Exception:
+                cached_prof = get_utr_player_profile(str(cand["utr_id"]))
+                if cached_prof and cached_prof.get("utr_singles") is not None:
+                    prof = cached_prof
+                elif name_sim >= 0.7 and profile_fetches < MAX_CANDIDATE_PROFILE_FETCHES:
+                    profile_fetches += 1
+                    try:
+                        prof = self.utr_scraper.get_player_profile(cand["utr_id"])
+                    except Exception:
+                        prof = None
+                else:
                     prof = None
                 if prof:
                     cand["utr_singles"] = prof.get("utr_singles")
@@ -323,6 +347,8 @@ class PlayerMatcher:
             logger.warning(f"No qualified candidates (by name similarity) for {usta_name}")
             return None
 
+        scored_candidates.sort(key=lambda x: x["confidence"], reverse=True)
+
         # Level 3: Tournament Circle Heuristic (Deep Match History Verification)
         # Only run if we have candidates and have tournament_players to compare against
         if no_cross_ref:
@@ -336,8 +362,9 @@ class PlayerMatcher:
                 # Load golden mapping for known UTR_ID -> USTA_ID cross-reference
                 utr_by_usta, usta_by_utr = self.load_golden_mapping()
                 
-                logger.info(f"Running Match History Circle heuristic for {usta_name} against {len(scored_candidates)} candidates...")
-                for item in scored_candidates:
+                circle_candidates = scored_candidates[:MAX_CIRCLE_CANDIDATES]
+                logger.info(f"Running Match History Circle heuristic for {usta_name} against {len(circle_candidates)} candidates...")
+                for item in circle_candidates:
                     cand = item["candidate"]
                     matches = self.utr_scraper.get_player_matches(cand["utr_id"])
                     

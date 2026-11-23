@@ -22,7 +22,8 @@ class FakeUSTA:
         self.called = None
 
     def get_tournament_info(self, tid):
-        return {"name": "Test Cup", "guid": "ABCD1234-0000-0000-0000-000000000000",
+        return {"name": "Test Cup (Flighted Draws)",
+                "guid": "ABCD1234-0000-0000-0000-000000000000",
                 "start_date": "2026-12-01"}
 
     def scrape_tournament(self, tid, division, headless=True, target_event_ids=None):
@@ -65,6 +66,7 @@ class FakeUTR:
 
 
 event = {"id": "E1", "label": "Singles Boys U12",
+         "player_selection": "Top-down by ranking", "draw_limit": 1,
          "division": {"gender": "BOYS", "eventType": "SINGLES",
                       "ageCategory": {"todsCode": "U12"}}}
 
@@ -86,6 +88,9 @@ print("\n[1/6] result shape...")
 assert len(df) == 2
 assert "Status" in df.columns and "WTN" in df.columns
 assert res["ranking_label"] == "B12 Rank", res["ranking_label"]
+assert res["player_selection"] == "Top-down by ranking", res.get("player_selection")
+assert res["draw_limit"] == 1, res.get("draw_limit")
+assert res["flighted"] is True, res.get("flighted")
 print("  PASSED")
 
 print("\n[2/6] values...")

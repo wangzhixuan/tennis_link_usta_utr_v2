@@ -97,6 +97,38 @@ with patch.object(matcher.utr_scraper, 'search_players', return_value=mock_candi
     assert result["confidence"] > 0.9
     print(f"  Name/Geo exact match: {result['utr_id']} (confidence={result['confidence']:.2f})")
 
+# Level 2b: cached candidate profiles avoid extra UTR requests
+from scripts.service.db import save_utr_player_profile
+save_utr_player_profile("UTR_CACHED_CAND", "Cached Candidate", city="Boston",
+                        state="MA", utr_singles=4.5)
+cached_player = {"usta_id": "FRESH_CACHED_CAND", "name": "Cached Candidate",
+                 "city": "Boston", "state": "MA"}
+cached_candidates = [{"utr_id": "UTR_CACHED_CAND", "name": "Cached Candidate",
+                      "city": "Boston", "state": "MA", "utr_singles": 0.0,
+                      "utr_doubles": None}]
+with patch.object(matcher.utr_scraper, 'search_players', return_value=cached_candidates), \
+     patch.object(matcher.utr_scraper, 'get_player_profile') as mock_profile, \
+     patch.object(matcher.utr_scraper, 'get_player_matches', return_value=[]):
+    result = matcher.find_utr_profile(cached_player)
+assert result is not None and result["utr_id"] == "UTR_CACHED_CAND"
+mock_profile.assert_not_called()
+print("  Cached candidate profile reused: PASSED")
+
+# Level 2c: cap candidate profile fetches per player
+cap_candidates = [{"utr_id": f"CAP{i}", "name": f"Cap Test {i}", "city": "Boston",
+                   "state": "MA", "utr_singles": 0.0, "utr_doubles": None}
+                  for i in range(5)]
+cap_player = {"usta_id": "FRESH_CAP", "name": "Cap Test", "city": "Boston", "state": "MA"}
+with patch.object(matcher.utr_scraper, 'search_players', return_value=cap_candidates), \
+     patch.object(matcher.utr_scraper, 'get_player_profile',
+                  return_value={"name": "Cap Test", "city": "Boston", "state": "MA",
+                                "utr_singles": 5.0, "utr_doubles": 4.0}) as mock_profile, \
+     patch.object(matcher.utr_scraper, 'get_player_matches', return_value=[]):
+    result = matcher.find_utr_profile(cap_player)
+assert result is not None
+assert mock_profile.call_count <= 3, mock_profile.call_count
+print("  Candidate profile fetch capped: PASSED")
+
 # Level 3: Match history circle heuristic (use fresh IDs not in cache)
 usta_player3 = {"usta_id": "FRESH_001", "name": "Bob Smith", "city": "Chicago", "state": "IL"}
 tournament_players = [

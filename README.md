@@ -71,7 +71,7 @@ venv\Scripts\activate
 # 3. Install Python packages
 pip install -r requirements.txt
 
-# 4. Install the Playwright Chromium browser
+# 4. Install the Playwright Chromium browser (separate download)
 python -m playwright install chromium
 # (Linux only: also run)
 # python -m playwright install-deps chromium
@@ -80,6 +80,11 @@ python -m playwright install chromium
 copy .env.example .env        # Windows
 # cp .env.example .env        # macOS/Linux
 ```
+
+`requirements.txt` covers only Python packages from PyPI. Playwright's browser binaries
+(Chromium, ~150 MB) are platform-specific downloads, not Python packages, so `pip` cannot
+install them — step 4 downloads the build matching your OS/CPU into Playwright's cache.
+Always run step 4 with the **same interpreter/venv** you use to run the app.
 
 ### 6. Fill in `.env`
 
@@ -161,6 +166,20 @@ Each event under a tournament has a checkbox and a tooltip showing **Draw type**
 click **Run selected**; each event goes through the full pipeline and appears in its own
 results tab, using the same results panel as Tournament Players (pinned `#`, sort controls,
 TSV/Excel downloads, and **Report Wrong Mapping**).
+
+For events whose selection is **Top-down by ranking** or **Bottom-up by ranking**, results
+default to ranking-points order (descending or ascending, respectively) and show a
+**provisional cutoff** at the draw limit: shaded rows are currently inside the cutoff, and a
+dashed line marks the cutoff. This is temporary until USTA finalizes the draw.
+
+For tournaments marked **“Flighted Draws”**, the provisionally selected players are split into
+**3 flights by WTN ascending**: Flight 1 = lowest WTN (top flight), Flight 2 = middle,
+Flight 3 = highest WTN. Rows are colored per flight, and players outside the ranking cutoff
+(or withdrawn) are grey — so a very low-WTN player can still miss the cut. **Withdrawn players
+are hidden by default** (use the “Show withdrawn” toggle to reveal them), excluded from flight
+assignment/counts, and shown grey if revealed. Flighted results default to **WTN ascending**. If
+the selected count isn’t divisible by 3, higher flights receive the extra player(s) and a
+provisional note is shown above the table.
 
 The search configuration (location, dates, per-level radii) is collapsed into a
 **Search configuration** expander once results exist, keeping the page compact.
@@ -262,5 +281,28 @@ setup, or back up `tennislink.db` first.
 - **Golden mapping is personal data**: mapping CSVs and everything under `data/`
   (tournament reports + SQLite DBs) are git-ignored on purpose. Share source code, not
   those files.
+- **Fresh machine / slow UTR matching**: `tennislink.db` and the golden mapping CSV are
+  personal and not committed. On a new machine the matcher starts from name/location
+  heuristics and improves as matches are cached; UTR search is rate-limited, so a large first
+  run can pause after a batch. Copying `tennislink.db` (and the golden CSV) from the old machine
+  restores the cache instantly, or use the **Bootstrap Pairs** tab to seed new mappings.
+- **Playwright browser missing** (`Executable doesn't exist at ...chrome-mac-x64/...`):
+  `pip install -r requirements.txt` does not install browsers. Activate the venv and run:
+  ```sh
+  python -m playwright install chromium
+  ```
+  To see which interpreter and path are being used:
+  ```sh
+  python -c "import sys, playwright; print(sys.executable); print(playwright.__file__)"
+  python -m playwright install --dry-run chromium
+  python -c "from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()"
+  ```
+  On Apple Silicon, `chrome-mac-x64` means Playwright wants the Intel build (usually an x64
+  Python/Rosetta). Compare `uname -m` with
+  `python -c "import platform; print(platform.machine())"`; use an arm64 venv or reinstall
+  with `python -m playwright install --force chromium`. If Streamlit reports a different path
+  than the one installed, launch it with the same venv: `./venv/bin/python -m streamlit run app.py`.
+  The browser cache is `~/Library/Caches/ms-playwright` on macOS, `~/.cache/ms-playwright` on
+  Linux, and `%LOCALAPPDATA%\ms-playwright` on Windows (override with `PLAYWRIGHT_BROWSERS_PATH`).
 - **Playwright profile is per-machine**: on a new machine you log in once through the UI;
   the session is stored in `PLAYWRIGHT_USER_DIR` and reused afterward.

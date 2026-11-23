@@ -23,7 +23,8 @@ class FakeUSTA:
         self.called = None
 
     def get_tournament_info(self, tid):
-        return {"name": "Test Cup", "guid": "ABCD1234-0000-0000-0000-000000000000",
+        return {"name": "Test Cup (Flighted Draws)",
+                "guid": "ABCD1234-0000-0000-0000-000000000000",
                 "start_date": "2026-12-01"}
 
     def scrape_tournament(self, tid, division, headless=True, target_event_ids=None):
@@ -34,6 +35,13 @@ class FakeUSTA:
         return {"usta_id": usta_id, "name": f"Player {usta_id}", "city": "San Diego",
                 "state": "CA", "wtn_singles": 30.0, "wtn_doubles": 29.0,
                 "rankings": [], "gender": "MALE"}
+
+    def fetch_events(self, tid):
+        return [{"id": "E1",
+                 "division": {"gender": "BOYS", "eventType": "SINGLES",
+                              "ageCategory": {"todsCode": "U12", "maximumAge": 12}},
+                 "formatConfiguration": {"selectionProcess": "TOP_DOWN_BY_RANKING",
+                                         "entriesLimit": 32}}]
 
 
 class FakeMatcher:
@@ -77,6 +85,9 @@ try:
     assert len(df) == 2
     assert "New" in df.columns and "Status" in df.columns
     assert r1["ranking_label"] == "B12 Rank"
+    assert r1["player_selection"] == "Top-down by ranking", r1.get("player_selection")
+    assert r1["draw_limit"] == 32, r1.get("draw_limit")
+    assert r1["flighted"] is True, r1.get("flighted")
     assert df.iloc[0]["UTR"] == 4.0
     assert r1["new_count"] == 0 and r1["previous_count"] is None
     assert os.path.exists(r1["out_path"])

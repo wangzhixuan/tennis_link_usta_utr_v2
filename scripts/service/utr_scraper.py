@@ -55,6 +55,7 @@ class UTRScraper:
         self.auth_token = None
         self._no_cred_warned = False
         self._jwt_cache = jwt
+        self._match_cache = {}
         self.last_status_code: Optional[int] = None
         self.last_profile_not_found: bool = False
         self.session.headers.update({
@@ -267,8 +268,12 @@ class UTRScraper:
             )
             return []
         params = {"query": name, "top": 10}
+        jwt = self._ensure_jwt()
+        headers = {"Cookie": f"jwt={jwt}"} if jwt else {}
         try:
-            resp = self.session.get(SEARCH_URL, params=params, timeout=10)
+            resp = self.session.get(SEARCH_URL, params=params, headers=headers, timeout=10)
+            if resp.status_code in (401, 403) and headers:
+                resp = self.session.get(SEARCH_URL, params=params, timeout=10)
             if resp.status_code == 429:
                 self._mark_rate_limited()
                 return []
@@ -350,6 +355,9 @@ class UTRScraper:
         Return every singles match in a player's UTR history (one entry per match/opponent),
         including date, score and outcome for cross-source match correlation.
         """
+        cache_key = str(utr_id)
+        if cache_key in self._match_cache:
+            return self._match_cache[cache_key]
         if self.is_rate_limited():
             logger.warning(
                 f"UTR is rate-limited; skipping match history for {utr_id} "
@@ -415,6 +423,7 @@ class UTRScraper:
                         })
 
             logger.info(f"Found {len(entries)} match entries for UTR ID {utr_id}")
+            self._match_cache[cache_key] = entries
             return entries
         except Exception as e:
             logger.debug(f"Match history error: {e}")

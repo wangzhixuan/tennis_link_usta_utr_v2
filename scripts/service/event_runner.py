@@ -12,11 +12,13 @@ import logging
 import pandas as pd
 
 from scripts.service.db import (get_connection, save_usta_player_history, save_utr_player_history,
-                                get_checked_event, get_checked_event_for_label, save_checked_event)
+                                get_checked_event, get_checked_event_for_label,
+                                save_checked_event, normalize_event_label)
 from scripts.service.usta_scraper import USTAScraper
 from scripts.service.utr_scraper import UTRScraper
 from scripts.service.matcher import PlayerMatcher
 from scripts.service.render import short_ranking_label
+from scripts.service.tournament_finder import SELECTION_LABELS
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +59,55 @@ def _division_from_label(label):
     if age:
         out["ageCategory"] = {"todsCode": f"U{age}"}
     return out
+
+
+def _selection_display(code):
+    if not code:
+        return None
+    key = str(code).lower().replace("_", " ")
+    return SELECTION_LABELS.get(key, key.title())
+
+
+def _event_selection_meta(usta, tournament_id, event):
+    """Selection process + draw limit for one event; fetches details if missing."""
+    selection = event.get("player_selection")
+    draw_limit = event.get("draw_limit")
+    if selection and draw_limit is not None:
+        return selection, draw_limit
+    try:
+        events = usta.fetch_events(tournament_id)
+    except Exception:
+        return selection, draw_limit
+    eid = str(event.get("id") or "").upper()
+    for e in events:
+        if str(e.get("id") or "").upper() == eid:
+            fmt = e.get("formatConfiguration") or {}
+            if not selection:
+                selection = _selection_display(fmt.get("selectionProcess"))
+            if draw_limit is None:
+                draw_limit = fmt.get("entriesLimit") or fmt.get("drawSize")
+            break
+    return selection, draw_limit
+
+
+def _division_selection_meta(usta, tournament, division):
+    """Selection process + draw limit when a division maps to one event."""
+    if not division:
+        return None, None
+    try:
+        events = usta.fetch_events(tournament)
+    except Exception:
+        return None, None
+    want = normalize_event_label(division)
+    matches = [
+        e for e in events
+        if normalize_event_label(USTAScraper._division_display_name(e.get("division") or {})) == want
+    ]
+    if len(matches) != 1:
+        return None, None
+    fmt = matches[0].get("formatConfiguration") or {}
+    return (_selection_display(fmt.get("selectionProcess")),
+            fmt.get("entriesLimit") or fmt.get("drawSize"))
 
 
 def build_ranking_list_name(division, gender=None):
@@ -132,6 +183,10 @@ def run_event(tournament_id, event, run_profiles=True, no_login=False,
         t_info = usta.get_tournament_info(tournament_id)
     except Exception as e:
         return {"ok": False, "error": f"Tournament info failed: {e}"}
+
+    player_selection, draw_limit = _event_selection_meta(
+        usta, t_info.get("guid") or tournament_id, event)
+    flighted = "flighted" in (t_info.get("name") or "").lower()
 
     log(f"Fetching players for {t_info.get('name')} — {event.get('label')}...")
     try:
@@ -299,6 +354,8 @@ def run_event(tournament_id, event, run_profiles=True, no_login=False,
 
     return {"ok": True, "df": df, "ranking_label": ranking_label,
             "fname": fname, "out_path": out_path, "rate_limited": rate_limited,
+            "player_selection": player_selection, "draw_limit": draw_limit,
+            "flighted": flighted,
             "new_count": len(new_ids),
             "previous_count": len(previous_ids) if previous else None}
 
@@ -319,6 +376,10 @@ def run_division(tournament, division="", run_profiles=True, no_login=False,
         t_info = usta.get_tournament_info(tournament)
     except Exception as e:
         return {"ok": False, "error": f"Tournament info failed: {e}"}
+
+    player_selection, draw_limit = _division_selection_meta(
+        usta, t_info.get("guid") or str(tournament), division)
+    flighted = "flighted" in (t_info.get("name") or "").lower()
 
     log(f"Fetching players for {t_info.get('name')} — {division_label}...")
     try:
@@ -513,5 +574,7 @@ def run_division(tournament, division="", run_profiles=True, no_login=False,
 
     return {"ok": True, "df": df, "ranking_label": ranking_list_label,
             "fname": fname, "out_path": out_path, "rate_limited": rate_limited,
+            "player_selection": player_selection, "draw_limit": draw_limit,
+            "flighted": flighted,
             "new_count": len(new_ids),
             "previous_count": len(previous_ids) if previous else None}

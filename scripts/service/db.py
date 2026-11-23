@@ -381,45 +381,112 @@ def delete_checked_event(event_key):
         conn.commit()
 
 
+def _canonical_tournament_id(tournament_id):
+    return str(tournament_id or "").strip().upper()
+
+
+def _canonical_event_key(event_key, tournament_id):
+    """Normalize the tournament-id prefix of a division-style key."""
+    key = str(event_key or "")
+    old = str(tournament_id or "")
+    if old and key.upper().startswith(old.upper()):
+        return _canonical_tournament_id(old) + key[len(old):]
+    return key
+
+
 def save_checked_event(event_key, tournament_id, event_id, tournament_name,
                        event_label, level, division, roster, event_date=None,
                        checked_at=None):
-    """Upsert a checked event and its current roster (for later new-player detection)."""
+    """Upsert a checked event, one row per (tournament, normalized event label)."""
     now = checked_at or datetime.datetime.now().isoformat()
-    division_json = json.dumps(division or {})
-    roster_json = json.dumps(roster or [])
-
-    # If this is a division-level save, reuse an existing event-level row for the
-    # same tournament + event label so history stays one row per event.
-    if event_id is None:
-        with get_connection() as conn:
-            existing = conn.execute(
-                "SELECT event_key, event_id, event_label FROM checked_events "
-                "WHERE tournament_id = ?", (tournament_id,)
-            ).fetchall()
-        target = normalize_event_label(event_label)
-        for row in existing:
-            if normalize_event_label(row["event_label"]) == target:
-                event_key = row["event_key"]
-                event_id = row["event_id"]
-                break
+    tid = _canonical_tournament_id(tournament_id)
+    eid = str(event_id) if event_id else None
 
     with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM checked_events WHERE UPPER(tournament_id) = ?", (tid,)
+        ).fetchall()
+
+    target = normalize_event_label(event_label)
+    group = [r for r in rows if normalize_event_label(r["event_label"]) == target]
+
+    merged_eid = eid or next((r["event_id"] for r in group if r["event_id"]), None)
+
+    merged_division = division or {}
+    if not merged_division:
+        for r in group:
+            try:
+                d = json.loads(r["division_json"] or "{}")
+            except Exception:
+                d = {}
+            if d:
+                merged_division = d
+                break
+
+    merged_level = level or next((r["level"] for r in group if r["level"]), None)
+    merged_date = event_date or next(
+        (r["event_date"] for r in group if r["event_date"]), None)
+    merged_name = tournament_name or next(
+        (r["tournament_name"] for r in group if r["tournament_name"]), None)
+    merged_label = event_label or next(
+        (r["event_label"] for r in group if r["event_label"]), None)
+
+    if merged_eid:
+        canonical_key = f"{tid}:{merged_eid}"
+    elif group:
+        canonical_key = group[0]["event_key"]
+    else:
+        canonical_key = _canonical_event_key(event_key, tournament_id)
+
+    division_json = json.dumps(merged_division or {})
+    roster_json = json.dumps(roster or [])
+
+    with get_connection() as conn:
+        for r in group:
+            conn.execute("DELETE FROM checked_events WHERE event_key = ?",
+                         (r["event_key"],))
+        conn.execute("DELETE FROM checked_events WHERE event_key = ?",
+                     (canonical_key,))
         conn.execute("""
             INSERT INTO checked_events (
                 event_key, tournament_id, event_id, tournament_name, event_label,
                 level, event_date, division_json, last_checked, player_count, roster_json
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(event_key) DO UPDATE SET
-                tournament_id=excluded.tournament_id, event_id=excluded.event_id,
-                tournament_name=excluded.tournament_name, event_label=excluded.event_label,
-                level=excluded.level, event_date=excluded.event_date,
-                division_json=COALESCE(NULLIF(excluded.division_json, '{}'), division_json),
-                last_checked=excluded.last_checked, player_count=excluded.player_count,
-                roster_json=excluded.roster_json
-        """, (event_key, tournament_id, event_id, tournament_name, event_label, level,
-              event_date, division_json, now, len(roster or []), roster_json))
+        """, (canonical_key, tid, merged_eid, merged_name, merged_label,
+              merged_level, merged_date, division_json, now,
+              len(roster or []), roster_json))
         conn.commit()
+
+
+def dedupe_checked_events():
+    """Collapse duplicate history rows by (tournament id, normalized event label)."""
+    rows = get_checked_events()
+    groups = {}
+    for r in rows:
+        key = (_canonical_tournament_id(r.get("tournament_id")),
+               normalize_event_label(r.get("event_label")))
+        groups.setdefault(key, []).append(r)
+
+    removed = 0
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        keep = max(group, key=lambda r: r.get("last_checked") or "")
+        merged_division = next(
+            (r.get("division") for r in group if r.get("division")), {})
+        merged_level = next((r.get("level") for r in group if r.get("level")), None)
+        merged_date = next(
+            (r.get("event_date") for r in group if r.get("event_date")), None)
+        merged_name = next(
+            (r.get("tournament_name") for r in group if r.get("tournament_name")), None)
+        save_checked_event(
+            keep.get("event_key"), keep.get("tournament_id"), keep.get("event_id"),
+            merged_name, keep.get("event_label"), merged_level, merged_division,
+            keep.get("roster") or [], event_date=merged_date,
+            checked_at=keep.get("last_checked"),
+        )
+        removed += len(group) - 1
+    return removed
 
 
 def _checked_row_to_dict(row):
@@ -440,6 +507,11 @@ def get_checked_event(event_key):
         row = conn.execute(
             "SELECT * FROM checked_events WHERE event_key = ?", (event_key,)
         ).fetchone()
+        if row is None:
+            row = conn.execute(
+                "SELECT * FROM checked_events WHERE UPPER(event_key) = UPPER(?)",
+                (event_key,)
+            ).fetchone()
     return _checked_row_to_dict(row) if row else None
 
 
@@ -448,7 +520,8 @@ def get_checked_event_for_label(tournament_id, event_label):
     target = normalize_event_label(event_label)
     with get_connection() as conn:
         rows = conn.execute(
-            "SELECT * FROM checked_events WHERE tournament_id = ?", (tournament_id,)
+            "SELECT * FROM checked_events WHERE UPPER(tournament_id) = UPPER(?)",
+            (tournament_id,)
         ).fetchall()
     for row in rows:
         if normalize_event_label(row["event_label"]) == target:
