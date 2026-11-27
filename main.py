@@ -8,6 +8,7 @@ from scripts.service.config import UTR_USER, UTR_PASS
 from scripts.service.usta_scraper import USTAScraper
 from scripts.service.utr_scraper import UTRScraper
 from scripts.service.matcher import PlayerMatcher
+from scripts.service.rankings import build_ranking_list_name, get_points_for_list
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -35,26 +36,6 @@ def parse_args():
     return parser.parse_args()
 
 
-def build_ranking_list_name(division: str) -> str:
-    """Convert 'Girls U12' -> 'Girls' 12 National Standings List (combined)'"""
-    if not division:
-        return None
-    parts = division.split()
-    gender = None
-    age = None
-    for p in parts:
-        pl = p.lower()
-        if pl in ("girls", "boys"):
-            gender = pl.capitalize()
-        elif pl.isdigit():
-            age = pl
-        elif pl.lower().startswith("u") and pl[1:].isdigit():
-            age = pl[1:]
-    if gender and age:
-        return f"{gender}' {age} National Standings List (combined)"
-    return None
-
-
 def build_output_path(tournament_info: dict, division: str) -> str:
     name = tournament_info["name"]
     guid = tournament_info["guid"][:8]
@@ -65,17 +46,6 @@ def build_output_path(tournament_info: dict, division: str) -> str:
     fname = f"Tournament.{yyyymmdd}.{safe_name}.{guid}.{safe_div}.tsv"
     os.makedirs(DATA_DIR, exist_ok=True)
     return os.path.join(DATA_DIR, fname)
-
-
-def get_points_for_list(rankings: list, list_name: str):
-    """Return points from the specified ranking list, or None."""
-    if not list_name:
-        return None
-    lower_target = list_name.lower()
-    for r in rankings:
-        if r.get("display_label", "").lower() == lower_target:
-            return r.get("points")
-    return None
 
 
 def main():

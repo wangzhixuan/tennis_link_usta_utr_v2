@@ -90,42 +90,6 @@ def open_login_browser(service: str):
             st.success(f"{service} login attempt completed. Check status again.")
 
 
-def is_mixed_team_division(division: str) -> bool:
-    if not division:
-        return False
-    lower = division.lower()
-    return "mixed" in lower and "team" in lower
-
-
-def build_ranking_list_name(division: str, gender: str = None) -> str:
-    if not division:
-        return None
-    parts = division.split()
-    gender_word = next((p.capitalize() for p in parts if p.lower() in ("girls", "boys")), None)
-    age = next((p for p in parts if p.isdigit() or (p.lower().startswith("u") and p[1:].isdigit())), None)
-    if age and age.lower().startswith("u"):
-        age = age[1:]
-    if gender_word is None and gender:
-        g = (gender or "").upper()
-        if g in ("F", "FEMALE"):
-            gender_word = "Girls"
-        elif g in ("M", "MALE"):
-            gender_word = "Boys"
-    if gender_word and age:
-        return f"{gender_word}' {age} National Standings List (combined)"
-    return None
-
-
-def get_points_for_list(rankings: list, list_name: str):
-    if not list_name:
-        return None
-    lower = list_name.lower()
-    for r in rankings:
-        if r.get("display_label", "").lower() == lower:
-            return r.get("points")
-    return None
-
-
 def days_old(iso_str: str) -> float:
     if not iso_str:
         return 60.0
