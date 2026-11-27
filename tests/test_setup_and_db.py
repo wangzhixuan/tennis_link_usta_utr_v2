@@ -65,6 +65,25 @@ assert row["city"] == "Dallas"
 assert row["wtn_doubles"] is None
 print("  usta_player_profiles: UPDATE = PASSED")
 
+# Empty ranking fetch must not erase cached ranking lists
+from scripts.service.db import save_usta_player_profile as _save_profile
+_save_profile("RANK_KEEP", "Rank Keep",
+              rankings=[{"display_label": "Boys' 12 Test List", "points": 123}])
+_save_profile("RANK_KEEP", "Rank Keep", city="Irvine")
+row = get_usta_player_profile("RANK_KEEP")
+kept = json.loads(row["ranking_json"]) if row["ranking_json"] else []
+assert kept and kept[0]["points"] == 123, kept
+_save_profile("RANK_KEEP", "Rank Keep", rankings=[])
+row = get_usta_player_profile("RANK_KEEP")
+kept = json.loads(row["ranking_json"]) if row["ranking_json"] else []
+assert kept and kept[0]["points"] == 123, kept
+with db.get_connection() as conn:
+    legacy = conn.execute(
+        "SELECT * FROM usta_player_rankings WHERE usta_id='RANK_KEEP'"
+    ).fetchall()
+assert len(legacy) == 1
+print("  usta_player_profiles: preserve rankings on empty fetch = PASSED")
+
 # Test utr_player_profiles CRUD
 save_utr_player_profile("UTR001", "John Doe", city="Austin", state="TX",
                          utr_singles=8.5, utr_doubles=9.0)
@@ -72,6 +91,20 @@ row = get_utr_player_profile("UTR001")
 assert row["utr_singles"] == 8.5
 assert row["utr_doubles"] == 9.0
 print("  utr_player_profiles: CRUD = PASSED")
+
+# Rounded UTR fetches must not erase a cached precise rating
+save_utr_player_profile("UTR_PREC", "Precise Player", utr_singles=5.19,
+                        utr_doubles=4.81)
+save_utr_player_profile("UTR_PREC", "Precise Player", utr_singles=5.0,
+                        utr_doubles=5.0)
+row = get_utr_player_profile("UTR_PREC")
+assert row["utr_singles"] == 5.19, row
+assert row["utr_doubles"] == 4.81, row
+save_utr_player_profile("UTR_PREC", "Precise Player", utr_singles=6.12,
+                        utr_doubles=5.03)
+row = get_utr_player_profile("UTR_PREC")
+assert row["utr_singles"] == 6.12 and row["utr_doubles"] == 5.03, row
+print("  utr_player_profiles: preserve precise over rounded = PASSED")
 
 # Test mappings CRUD
 save_mapping("TEST001", "UTR001", "test_script", 0.95)
@@ -94,7 +127,8 @@ print("  PASSED")
 # 5. Checked-event dedup by (tournament id, normalized event label)
 print("\n[5/5] Testing checked-event dedup...")
 from scripts.service.db import (save_checked_event, get_checked_events,
-                                dedupe_checked_events)
+                                dedupe_checked_events, save_event_draw,
+                                get_event_draw)
 
 div_g14 = {"gender": "GIRLS", "ageCategory": {"todsCode": "U14"}}
 r1 = [{"usta_id": "1", "name": "Alice", "status": "Accepted"}]
@@ -104,7 +138,9 @@ tid = "AAAAAAAA-1111-2222-3333-444444444444"
 # event-level first, then division-level (mixed case) -> one row, event id kept
 save_checked_event(f"{tid}:E1", tid, "E1", "Cup", "Singles Girls U14",
                    "Level 6", div_g14, r1, event_date="2026-12-01",
-                   checked_at="2026-12-01T10:00:00")
+                   checked_at="2026-12-01T10:00:00",
+                   report_path="data/tournaments/report.tsv",
+                   result_meta={"ranking_label": "G14 Rank"})
 save_checked_event(f"{tid.lower()}:division:Singles Girls U14", tid.lower(), None,
                    "Cup", "Singles Girls U14", None, {}, r2,
                    event_date="2026-12-01", checked_at="2026-12-01T11:00:00")
@@ -113,6 +149,8 @@ assert len(rows) == 1, rows
 assert rows[0]["event_id"] == "E1"
 assert rows[0]["player_count"] == 2
 assert rows[0]["division"].get("gender") == "GIRLS"
+assert rows[0]["report_path"] == "data/tournaments/report.tsv"
+assert rows[0]["result_meta"].get("ranking_label") == "G14 Rank"
 
 # division-level first, then event-level -> canonical event key
 tid2 = "BBBBBBBB-1111-2222-3333-444444444444"
@@ -153,6 +191,12 @@ assert removed >= 1 and len(rows) == 1, (removed, rows)
 assert rows[0]["event_id"] == "E3"
 assert rows[0]["player_count"] == 2
 print("  PASSED")
+
+save_event_draw(tid, "E1", {"draws": [{"name": "Blue"}]})
+cached_draw = get_event_draw(tid, "E1")
+assert cached_draw and cached_draw["draw"]["draws"][0]["name"] == "Blue"
+assert cached_draw["updated_at"]
+print("  event draw cache: PASSED")
 
 # Cleanup test DB - force close all connections
 import sqlite3

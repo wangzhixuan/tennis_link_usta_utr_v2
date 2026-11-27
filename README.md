@@ -38,6 +38,7 @@ scripts/
     render.py            Results-table HTML/formatting helpers
     tournament_finder.py USTA tournament search + event details
     event_runner.py      Full enrichment pipeline for one event (Streamlit-free)
+    draws.py             Published-draw fetch/parse (PlayTennis auth) + WTN/UTR enrichment
   maintenance/           Debug / cleanup / one-time jobs (not imported by the app)
     check_zero_utr.py    Re-check players stuck at 0.00 UTR
     refresh_high_utr.py  Upgrade integer UTRs to precise decimals
@@ -128,14 +129,16 @@ In the browser:
 
 1. **Check Login Status** (sidebar) → log in to USTA/UTR once (the first time, log in manually —
    a browser window opens and stays logged in for later sessions).
-2. Open the **🎾 Tournament Players** tab and paste a tournament URL or GUID
-   (e.g. `2506261054211502`).
-3. Pick a division, then click **Run**.
+2. Open the **🎾 Tournament Players** tab → **New events**. Use **Tournament link** to paste a
+   tournament URL or GUID (e.g. `2506261054211502`), or **Search tournaments** to find one.
+3. Pick a division (optional), then click **Run**.
    Detailed USTA profiles (WTN/rankings) are refreshed for the players in the selected
    event, except those already pulled earlier the same day (reused from cache); enable
    *Skip detailed profiles* to use cached values only.
 4. Use **Report Wrong Mapping** to fix any bad USTA→UTR links.
-5. **Refresh All** re-fetches USTA/UTR data only for players updated before today.
+5. **Refresh profiles** re-fetches USTA/UTR data only for players updated before today.
+   **Refresh list** re-pulls the event and player list. Previously saved results load from disk
+   first, so you can inspect them before refreshing.
 
 The sidebar is limited to global items (login status and the mapping DB count); tournament
 settings and run options live inside the **🎾 Tournament Players** tab.
@@ -143,19 +146,27 @@ settings and run options live inside the **🎾 Tournament Players** tab.
 The results table (and TSV/Excel export) includes each player's tournament **Status**
 (`Accepted`, `Alternate`, or `Withdrawn`), derived from USTA's registration entry status.
 
-The main area is split into four tabs: **📖 User Guide** (default), **🎾 Tournament Players**
-(the results table), **🔎 Tournament Finder** (multi-level tournament search), and
-**🧩 Bootstrap Pairs** (auto-selected when the mapping DB has fewer than
-`BOOTSTRAP_MIN_PLAYERS` players).
+The main area is split into three tabs: **📖 User Guide** (default), **🎾 Tournament Players**
+(history, new events, and event results), and **🧩 Bootstrap Pairs** (auto-selected when the
+mapping DB has fewer than `BOOTSTRAP_MIN_PLAYERS` players).
+
+**🎾 Tournament Players** is laid out as:
+
+1. **Previously checked events** — expandable history; **Select events to view** loads their saved
+   results. Use **Refresh list** in Event Result to re-run an event.
+2. **New events** — choose **Tournament link** (GUID/URL) or **Search tournaments** (Finder).
+3. **Event Result** — one tab per event; each has **Player list** and a **Draw** view when the
+   event is known. Saved TSVs load from disk first; **Refresh list** re-pulls the event,
+   **Refresh profiles** forces USTA/UTR refreshes, and **Refresh draw** re-pulls the bracket.
 
 ### Tournament Finder
 
-The **🔎 Tournament Finder** tab searches USTA junior tournaments around a ZIP, with a
-**configurable date range** and a **separate radius for every level** (Level 1–7; Open/Closed
-separate). It runs one USTA search per included level, merges and de-duplicates the results,
-and lists each tournament — sorted by start date, then level, then distance — showing name,
-dates, level, entry deadline and location without opening the row. Events are listed
-alphabetically.
+The **Tournament Finder** lives under **🎾 Tournament Players → New events → Search
+tournaments**. It searches USTA junior tournaments around a ZIP, with a **configurable date
+range** and a **separate radius for every level** (Level 1–7; Open/Closed separate). It runs one
+USTA search per included level, merges and de-duplicates the results, and lists each tournament —
+sorted by start date, then level, then distance — showing name, dates, level, entry deadline and
+location without opening the row. Events are listed alphabetically.
 
 Tournament rows use a distinct color per level, and a distance chip whose color goes from
 **green (near) to red (far)** on a log-distance scale.
@@ -164,8 +175,9 @@ Each event under a tournament has a checkbox and a tooltip showing **Draw type**
 **Draw limit**, **Registrations closed**, plus **Surface** (when not "Outdoor Hard") and
 **Player selection** (when not "Top-down by ranking"). Select any number of events and
 click **Run selected**; each event goes through the full pipeline and appears in its own
-results tab, using the same results panel as Tournament Players (pinned `#`, sort controls,
-TSV/Excel downloads, and **Report Wrong Mapping**).
+results tab, using the same results panel as direct runs (pinned `#`, sort controls,
+TSV/Excel downloads, **Refresh list**, **Refresh profiles**, and **Report Wrong Mapping**). For a
+specific event the result view has a **Draw** selector; choose it and click **Show draw**.
 
 For events whose selection is **Top-down by ranking** or **Bottom-up by ranking**, results
 default to ranking-points order (descending or ascending, respectively) and show a
@@ -186,6 +198,21 @@ The search configuration (location, dates, per-level radii) is collapsed into a
 
 Search filters are limited to location + per-level radius for now (no age/gender/WTN).
 Location is geocoded with OpenStreetMap Nominatim.
+
+### Draw view
+
+When a result's event is known, its **Event Result** tab gains a **Draw** view next to
+**Player list**. Choose **Draw** and click **Show draw** to see each flight/round with player
+names plus **WTN** from the USTA draw and **UTR** from the local cache. Byes/TBDs are handled,
+winners are highlighted, and scores/schedules are shown. Player boxes are shaded by combined
+strength **relative to the players in that event** (green = stronger: higher UTR / lower WTN).
+All player boxes use the same grey outline.
+
+USTA only exposes draws to a signed-in PlayTennis account, so the first use may show a **Sign in
+to USTA / PlayTennis** button; that opens a browser using the persistent profile and waits for the
+login. Fetched draws are cached in SQLite (`event_draws`), so later visits load them instantly;
+**Refresh draw** forces a fresh pull. If UTR values are missing, the **Fetch missing UTRs** button
+runs the normal matcher for the draw players (subject to UTR rate limits).
 
 ### CLI (single tournament)
 
@@ -267,6 +294,7 @@ python tests/test_event_runner.py            # single-event pipeline + new-playe
 python tests/test_run_division.py            # division run + history merge
 python tests/test_render_table.py            # results-table HTML, badges, ordering
 python tests/test_tournament_finder.py       # Finder search merge + event tooltips
+python tests/test_draws.py                   # published-draw parsing + bracket HTML
 ```
 
 Note: tests use the project's SQLite DB and may recreate/clear it. Run them on a scratch
@@ -278,6 +306,10 @@ setup, or back up `tennislink.db` first.
   app enters a process-wide cooldown and stops all UTR requests for
   `UTR_RATE_LIMIT_COOLDOWN` seconds (default 300), showing a notice instead of hammering the
   API. Affected players show `N/A` for UTR until the cooldown clears.
+- **UTR rounded ratings**: UTR's profile endpoint sometimes serves whole-number ratings
+  (display `5.xx`) even with a valid JWT. The app detects this, falls back to the search endpoint
+  for precise decimals, keeps cached precise values instead of overwriting them, and only stores
+  rounded values when no precise rating can be found.
 - **Golden mapping is personal data**: mapping CSVs and everything under `data/`
   (tournament reports + SQLite DBs) are git-ignored on purpose. Share source code, not
   those files.

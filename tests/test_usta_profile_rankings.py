@@ -256,6 +256,17 @@ with patch('main.USTAScraper') as MockUSTAScraper, \
 print("  Profile-enriched pipeline: PASSED")
 print("  PASSED")
 
+print("\n[6/6] Preserving rankings when a fetch misses the rankings tab...")
+scraper2 = USTAScraper()
+kept = scraper2._parse_and_save_profile(
+    "RANK_KEEP_PARSER", {"info": PLAYER_INFO_FIXTURE, "rankings": RANKINGS_FIXTURE})
+assert len(kept["rankings"]) == 2, kept["rankings"]
+again = scraper2._parse_and_save_profile("RANK_KEEP_PARSER", {"info": PLAYER_INFO_FIXTURE})
+assert len(again["rankings"]) == 2, again.get("rankings")
+row = get_usta_player_profile("RANK_KEEP_PARSER")
+assert row["ranking_json"] and len(json.loads(row["ranking_json"])) == 2
+print("  Cached rankings preserved on empty fetch: PASSED")
+
 # Cleanup scratch DB
 import sqlite3, time, gc
 sqlite3.connect(db.DB_PATH).close()

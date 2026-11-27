@@ -148,11 +148,27 @@ def init_db():
                 division_json TEXT,
                 last_checked TEXT NOT NULL,
                 player_count INTEGER,
-                roster_json TEXT
+                roster_json TEXT,
+                report_path TEXT,
+                result_meta_json TEXT
             )
         """)
         if not _column_exists(cursor, "checked_events", "event_date"):
             cursor.execute("ALTER TABLE checked_events ADD COLUMN event_date TEXT")
+        if not _column_exists(cursor, "checked_events", "report_path"):
+            cursor.execute("ALTER TABLE checked_events ADD COLUMN report_path TEXT")
+        if not _column_exists(cursor, "checked_events", "result_meta_json"):
+            cursor.execute("ALTER TABLE checked_events ADD COLUMN result_meta_json TEXT")
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS event_draws (
+                tournament_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                draw_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (tournament_id, event_id)
+            )
+        """)
 
         conn.commit()
 
@@ -189,7 +205,7 @@ def save_usta_player_profile(usta_id, name, city=None, state=None, section=None,
                 wtn_doubles=excluded.wtn_doubles,
                 wtn_doubles_confidence=excluded.wtn_doubles_confidence,
                 wtn_doubles_date=excluded.wtn_doubles_date,
-                ranking_json=excluded.ranking_json,
+                ranking_json=COALESCE(excluded.ranking_json, ranking_json),
                 last_updated=excluded.last_updated
         """, (usta_id, name, city, state, section, district,
               gender, age_category, ball_color, competition_level,
@@ -198,9 +214,10 @@ def save_usta_player_profile(usta_id, name, city=None, state=None, section=None,
               wtn_doubles, wtn_doubles_confidence, wtn_doubles_date,
               ranking_json, now))
 
-        # Also populate legacy player_rankings table
-        conn.execute("DELETE FROM usta_player_rankings WHERE usta_id = ?", (usta_id,))
+        # Also populate legacy player_rankings table. An empty fetch must not
+        # erase previously cached ranking lists.
         if rankings:
+            conn.execute("DELETE FROM usta_player_rankings WHERE usta_id = ?", (usta_id,))
             for r in rankings:
                 if not r.get("display_label"):
                     continue
@@ -274,7 +291,22 @@ def save_utr_player_profile(utr_id, name, city=None, state=None, utr_singles=Non
             VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(utr_id) DO UPDATE SET
                 name=excluded.name, city=excluded.city, state=excluded.state,
-                utr_singles=excluded.utr_singles, utr_doubles=excluded.utr_doubles,
+                utr_singles=CASE
+                    WHEN excluded.utr_singles IS NOT NULL
+                         AND excluded.utr_singles = ROUND(excluded.utr_singles)
+                         AND utr_singles IS NOT NULL
+                         AND utr_singles != ROUND(utr_singles)
+                    THEN utr_singles
+                    ELSE COALESCE(excluded.utr_singles, utr_singles)
+                END,
+                utr_doubles=CASE
+                    WHEN excluded.utr_doubles IS NOT NULL
+                         AND excluded.utr_doubles = ROUND(excluded.utr_doubles)
+                         AND utr_doubles IS NOT NULL
+                         AND utr_doubles != ROUND(utr_doubles)
+                    THEN utr_doubles
+                    ELSE COALESCE(excluded.utr_doubles, utr_doubles)
+                END,
                 last_updated=excluded.last_updated
         """, (utr_id, name, city, state, utr_singles, utr_doubles, now))
         conn.commit()
@@ -352,6 +384,7 @@ def reset_all():
     """Delete every row from every table. Intended for scratch/bootstrap DBs only."""
     tables = (
         "checked_events",
+        "event_draws",
         "player_mappings",
         "usta_player_rankings",
         "usta_player_history",
@@ -396,7 +429,7 @@ def _canonical_event_key(event_key, tournament_id):
 
 def save_checked_event(event_key, tournament_id, event_id, tournament_name,
                        event_label, level, division, roster, event_date=None,
-                       checked_at=None):
+                       checked_at=None, report_path=None, result_meta=None):
     """Upsert a checked event, one row per (tournament, normalized event label)."""
     now = checked_at or datetime.datetime.now().isoformat()
     tid = _canonical_tournament_id(tournament_id)
@@ -430,6 +463,18 @@ def save_checked_event(event_key, tournament_id, event_id, tournament_name,
         (r["tournament_name"] for r in group if r["tournament_name"]), None)
     merged_label = event_label or next(
         (r["event_label"] for r in group if r["event_label"]), None)
+    merged_report = report_path or next(
+        (r["report_path"] for r in group if r["report_path"]), None)
+    merged_meta = result_meta
+    if not merged_meta:
+        for r in group:
+            try:
+                m = json.loads(r["result_meta_json"] or "{}")
+            except Exception:
+                m = {}
+            if m:
+                merged_meta = m
+                break
 
     if merged_eid:
         canonical_key = f"{tid}:{merged_eid}"
@@ -440,6 +485,7 @@ def save_checked_event(event_key, tournament_id, event_id, tournament_name,
 
     division_json = json.dumps(merged_division or {})
     roster_json = json.dumps(roster or [])
+    result_meta_json = json.dumps(merged_meta) if merged_meta else None
 
     with get_connection() as conn:
         for r in group:
@@ -450,11 +496,12 @@ def save_checked_event(event_key, tournament_id, event_id, tournament_name,
         conn.execute("""
             INSERT INTO checked_events (
                 event_key, tournament_id, event_id, tournament_name, event_label,
-                level, event_date, division_json, last_checked, player_count, roster_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                level, event_date, division_json, last_checked, player_count,
+                roster_json, report_path, result_meta_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (canonical_key, tid, merged_eid, merged_name, merged_label,
               merged_level, merged_date, division_json, now,
-              len(roster or []), roster_json))
+              len(roster or []), roster_json, merged_report, result_meta_json))
         conn.commit()
 
 
@@ -499,6 +546,10 @@ def _checked_row_to_dict(row):
         d["roster"] = json.loads(d.pop("roster_json") or "[]")
     except Exception:
         d["roster"] = []
+    try:
+        d["result_meta"] = json.loads(d.pop("result_meta_json") or "{}")
+    except Exception:
+        d["result_meta"] = {}
     return d
 
 
@@ -535,6 +586,37 @@ def get_checked_events():
             "SELECT * FROM checked_events ORDER BY last_checked DESC"
         ).fetchall()
     return [_checked_row_to_dict(r) for r in rows]
+
+
+def save_event_draw(tournament_id, event_id, draw_data):
+    tid = _canonical_tournament_id(tournament_id)
+    eid = str(event_id)
+    now = datetime.datetime.now().isoformat()
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT INTO event_draws (tournament_id, event_id, draw_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(tournament_id, event_id) DO UPDATE SET
+                draw_json=excluded.draw_json, updated_at=excluded.updated_at
+        """, (tid, eid, json.dumps(draw_data, default=str), now))
+        conn.commit()
+    return now
+
+
+def get_event_draw(tournament_id, event_id):
+    tid = _canonical_tournament_id(tournament_id)
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM event_draws WHERE tournament_id=? AND event_id=?",
+            (tid, str(event_id)),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        draw = json.loads(row["draw_json"])
+    except Exception:
+        return None
+    return {"draw": draw, "updated_at": row["updated_at"]}
 
 
 init_db()

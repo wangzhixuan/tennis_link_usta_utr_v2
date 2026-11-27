@@ -91,22 +91,24 @@ def _event_selection_meta(usta, tournament_id, event):
 
 
 def _division_selection_meta(usta, tournament, division):
-    """Selection process + draw limit when a division maps to one event."""
+    """Event id, selection process and draw limit when a division maps to one event."""
     if not division:
-        return None, None
+        return None, None, None
     try:
         events = usta.fetch_events(tournament)
     except Exception:
-        return None, None
+        return None, None, None
     want = normalize_event_label(division)
     matches = [
         e for e in events
         if normalize_event_label(USTAScraper._division_display_name(e.get("division") or {})) == want
     ]
     if len(matches) != 1:
-        return None, None
-    fmt = matches[0].get("formatConfiguration") or {}
-    return (_selection_display(fmt.get("selectionProcess")),
+        return None, None, None
+    event = matches[0]
+    fmt = event.get("formatConfiguration") or {}
+    return (event.get("id"),
+            _selection_display(fmt.get("selectionProcess")),
             fmt.get("entriesLimit") or fmt.get("drawSize"))
 
 
@@ -161,7 +163,8 @@ def _is_mixed_team_division(division):
 
 
 def run_event(tournament_id, event, run_profiles=True, no_login=False,
-              no_cross_ref=False, progress=None, usta=None, utr=None):
+              no_cross_ref=False, progress=None, usta=None, utr=None,
+              force_refresh_ids=None):
     """
     Run the full pipeline for one event.
 
@@ -170,6 +173,7 @@ def run_event(tournament_id, event, run_profiles=True, no_login=False,
     """
     log = progress or (lambda m: None)
     usta = usta or USTAScraper()
+    force_ids = {str(x) for x in (force_refresh_ids or set())}
     division = event.get("division") or {}
     division_str = _division_string(division) or (event.get("label") or "")
     if not division:
@@ -284,7 +288,9 @@ def run_event(tournament_id, event, run_profiles=True, no_login=False,
                     uc = dict(urow)
                     utr_ts = uc.get("last_updated", "")
                     cs = uc.get("utr_singles")
-                    if cs is not None and cs != 0.0 and cs != int(cs):
+                    force = usta_id in force_ids
+                    use_cache = not force or _updated_today(utr_ts)
+                    if use_cache and cs is not None and cs != 0.0 and cs != int(cs):
                         utr_singles = cs
                         utr_doubles = uc.get("utr_doubles")
 
@@ -347,7 +353,15 @@ def run_event(tournament_id, event, run_profiles=True, no_login=False,
         save_checked_event(
             event_key, tournament_id, event.get("id"), t_info.get("name"),
             event.get("label"), event.get("level"), division, roster,
-            event_date=t_info.get("start_date"),
+            event_date=t_info.get("start_date"), report_path=out_path,
+            result_meta={
+                "fname": fname, "ranking_label": ranking_label,
+                "player_selection": player_selection, "draw_limit": draw_limit,
+                "flighted": flighted, "event_id": str(event.get("id") or ""),
+                "event_label": event.get("label"),
+                "tournament_name": t_info.get("name"),
+                "division": division_str,
+            },
         )
     except Exception as e:
         logger.warning(f"Failed to save checked event {event_key}: {e}")
@@ -356,6 +370,9 @@ def run_event(tournament_id, event, run_profiles=True, no_login=False,
             "fname": fname, "out_path": out_path, "rate_limited": rate_limited,
             "player_selection": player_selection, "draw_limit": draw_limit,
             "flighted": flighted,
+            "event_id": str(event.get("id")) if event.get("id") else None,
+            "event_label": event.get("label"),
+            "tournament_name": t_info.get("name"),
             "new_count": len(new_ids),
             "previous_count": len(previous_ids) if previous else None}
 
@@ -377,7 +394,7 @@ def run_division(tournament, division="", run_profiles=True, no_login=False,
     except Exception as e:
         return {"ok": False, "error": f"Tournament info failed: {e}"}
 
-    player_selection, draw_limit = _division_selection_meta(
+    event_id, player_selection, draw_limit = _division_selection_meta(
         usta, t_info.get("guid") or str(tournament), division)
     flighted = "flighted" in (t_info.get("name") or "").lower()
 
@@ -567,7 +584,16 @@ def run_division(tournament, division="", run_profiles=True, no_login=False,
                    "status": p.get("status")} for p in players]
         save_checked_event(
             event_key, tournament_guid, None, t_info.get("name"), division_label,
-            None, _division_from_label(division), roster, event_date=t_info.get("start_date"),
+            None, _division_from_label(division), roster,
+            event_date=t_info.get("start_date"), report_path=out_path,
+            result_meta={
+                "fname": fname, "ranking_label": ranking_list_label,
+                "player_selection": player_selection, "draw_limit": draw_limit,
+                "flighted": flighted, "event_id": str(event_id or ""),
+                "event_label": division_label,
+                "tournament_name": t_info.get("name"),
+                "division": division,
+            },
         )
     except Exception as e:
         logger.warning(f"Failed to save checked event {event_key}: {e}")
@@ -576,5 +602,8 @@ def run_division(tournament, division="", run_profiles=True, no_login=False,
             "fname": fname, "out_path": out_path, "rate_limited": rate_limited,
             "player_selection": player_selection, "draw_limit": draw_limit,
             "flighted": flighted,
+            "event_id": str(event_id) if event_id else None,
+            "event_label": division_label,
+            "tournament_name": t_info.get("name"),
             "new_count": len(new_ids),
             "previous_count": len(previous_ids) if previous else None}

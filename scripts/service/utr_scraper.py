@@ -6,7 +6,7 @@ import logging
 import requests
 from typing import Optional
 from scripts.service.config import UTR_USER, UTR_PASS, PLAYWRIGHT_USER_DIR
-from scripts.service.db import save_utr_player_profile
+from scripts.service.db import save_utr_player_profile, get_utr_player_profile
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -27,10 +27,20 @@ class UTRProfileNotFoundError(Exception):
 class UTRScraper:
     # Process-wide cooldown: once UTR returns 429, stop calling it for a while.
     _rate_limited_until = 0.0
+    # UTR sometimes serves rounded ratings (display like "5.xx") instead of decimals.
+    _precision_degraded = False
 
     @classmethod
     def reset_rate_limit(cls):
         cls._rate_limited_until = 0.0
+
+    @classmethod
+    def is_precision_degraded(cls) -> bool:
+        return cls._precision_degraded
+
+    @classmethod
+    def reset_precision_degraded(cls):
+        cls._precision_degraded = False
 
     @classmethod
     def is_rate_limited(cls) -> bool:
@@ -203,6 +213,59 @@ class UTRScraper:
                 "total_matches": data.get("totalResults"),
                 "nationality": data.get("locationNationality"),
             }
+
+            display = data.get("singlesUtrDisplay") or data.get("myUtrSinglesDisplay")
+            precision_hidden = "xx" in str(display or "").lower()
+            if precision_hidden:
+                if not type(self)._precision_degraded:
+                    type(self)._precision_degraded = True
+                    logger.warning(
+                        "UTR is returning rounded ratings (display like 5.xx); "
+                        "keeping cached precise values where available."
+                    )
+            elif type(self)._precision_degraded:
+                type(self)._precision_degraded = False
+
+            def _precise(value):
+                try:
+                    f = float(value)
+                    return f > 0 and f != int(f)
+                except (TypeError, ValueError):
+                    return False
+
+            existing = get_utr_player_profile(str(utr_id))
+            if precision_hidden:
+                # The profile endpoint now rounds ratings ("5.xx"), but the search
+                # endpoint still returns precise decimals. Look up this exact ID even
+                # when a precise value is cached, so explicit refreshes can update it.
+                try:
+                    candidates = self.search_players(
+                        result.get("name") or "",
+                        city=result.get("city"), state=result.get("state"))
+                    exact = next(
+                        (c for c in candidates
+                         if str(c.get("utr_id")) == str(utr_id)), None)
+                    if exact:
+                        if exact.get("utr_singles") is not None:
+                            result["utr_singles"] = exact["utr_singles"]
+                        if exact.get("utr_doubles") is not None:
+                            result["utr_doubles"] = exact["utr_doubles"]
+                        logger.info(
+                            f"UTR profile for {result['name']} was rounded; using "
+                            f"search rating S={result['utr_singles']} "
+                            f"D={result['utr_doubles']}")
+                except Exception as exc:
+                    logger.debug(
+                        f"UTR precise-rating search failed for {utr_id}: {exc}")
+
+            if existing:
+                if (_precise(existing.get("utr_singles"))
+                        and not _precise(result["utr_singles"])):
+                    result["utr_singles"] = existing["utr_singles"]
+                if (_precise(existing.get("utr_doubles"))
+                        and not _precise(result["utr_doubles"])):
+                    result["utr_doubles"] = existing["utr_doubles"]
+
             save_utr_player_profile(
                 utr_id=result["utr_id"], name=result["name"],
                 city=result["city"], state=result["state"],

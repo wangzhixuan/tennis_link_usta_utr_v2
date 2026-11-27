@@ -13,11 +13,14 @@ from scripts.service.render import (build_results_html, short_ranking_label,
                             order_checked_events, checked_event_label,
                             ranking_selection_mode, selection_cutoff,
                             selected_by_ranking, flight_assignments,
-                            split_withdrawn)
+                            split_withdrawn, build_draw_html)
 from scripts.service.tournament_finder import (JUNIOR_LEVELS, search_tournaments,
                                        fetch_tournament_events, event_tooltip,
                                        tournament_sort_key)
 from scripts.service.event_runner import run_event, run_division
+from scripts.service.draws import (DrawAuthError, fetch_event_draw,
+                                   signin_playtennis, fetch_missing_utrs,
+                                   missing_utr_players)
 
 from scripts.service.config import (UTR_USER, UTR_PASS, DB_PATH,
                             BOOTSTRAP_MIN_PLAYERS, BOOTSTRAP_MAX_PLAYERS, BOOTSTRAP_MAX_DEPTH)
@@ -27,7 +30,9 @@ from scripts.service.matcher import (PlayerMatcher, WTN_UTR_INTERCEPT, WTN_UTR_S
                              WTN_UTR_RESID_SD, RATING_MIN_COMPATIBILITY)
 from scripts.service.db import (get_connection, save_mapping, save_usta_player_history,
                         save_utr_player_history, count_mappings, get_checked_events,
-                        get_checked_event, save_checked_event, dedupe_checked_events)
+                        get_checked_event, get_checked_event_for_label,
+                        save_checked_event, dedupe_checked_events,
+                        normalize_event_label)
 
 st.set_page_config(page_title="TennisLink", layout="wide", initial_sidebar_state="expanded")
 
@@ -318,16 +323,21 @@ TennisLink pulls a **USTA tournament draw** and enriches each player with their
 
 1. **Check logins** (sidebar → *Login Status* → **Check Login Status**). Log in to both
    **USTA** and **UTR**; both are required for complete data and for bootstrapping.
-2. **Open the 🎾 Tournament Players tab** and paste a USTA TennisLink tournament **URL or GUID**
-   (e.g. `2506261054211502`).
+2. **Open the 🎾 Tournament Players tab** → **New events**. Use **Tournament link** to paste a
+   USTA TennisLink tournament **URL or GUID** (e.g. `2506261054211502`), or **Search tournaments**
+   to find one by location/date/level.
 3. **Pick a division** (optional) — the dropdown fills from the tournament's events
    (e.g. `Boys 18`). Leave it on *All divisions* for everyone.
 4. **Run** — click **Run** in that tab. USTA profiles and UTR ratings are fetched and cached locally.
 5. **Read the table** — `WTN` is the USTA World Tennis Number; the ranking column shows points
    in the selected list; `UTR` is the matched Universal Tennis Rating, with a link to each profile.
-6. **Refresh All** — re-fetch only players profiled before today.
+6. **Refresh list / Refresh profiles** — saved results load from disk first. **Refresh list**
+   re-pulls the event/players; **Refresh profiles** re-fetches only players profiled before today.
 7. **Report Wrong Mapping** — fix an incorrect USTA→UTR link; your correction is authoritative.
 8. **Download** — export the results as **TSV** or **Excel** from the toolbar.
+9. **Event Result** — each event gets a tab with **Player list** and, when available, **Draw**.
+   Choose **Draw** and click **Show draw** to see the bracket with WTN/UTR. Draws need a
+   PlayTennis sign-in; use the sign-in button if prompted.
 
 > **Fresh install?** If the mapping DB is nearly empty, a **Bootstrap mapping DB** panel appears
 > above. Enter one USTA↔UTR pair you already know and TennisLink will cross-check match histories
@@ -440,7 +450,7 @@ def render_results_table(display_df, col_order, ranking_label,
 
 def render_players_form():
     """Tournament Players settings live in the tab (not the global sidebar)."""
-    st.subheader("🎾 Tournament Players")
+    st.caption("Paste a tournament GUID or URL, choose a division, and run.")
     saved = st.session_state.get("_saved_inputs") or {}
 
     tournament = st.text_input(
@@ -467,6 +477,21 @@ def render_players_form():
         if division == "All divisions":
             division = ""
 
+    if (tournament and division
+            and not st.session_state.get("finder_history_select")):
+        try:
+            tid = USTAScraper.extract_guid(tournament)
+        except Exception:
+            tid = None
+        if tid:
+            auto_key = f"_auto_saved_{tid}_{division}"
+            if not st.session_state.get(auto_key):
+                saved_event = get_checked_event_for_label(tid, division)
+                st.session_state._cached_events = (
+                    [saved_event]
+                    if saved_event and _find_report_path(saved_event) else [])
+                st.session_state[auto_key] = True
+
     with st.expander("Run options", expanded=False):
         no_login = st.checkbox("Skip UTR login", key="players_no_login")
         no_profiles = st.checkbox("Skip detailed profiles", key="players_no_profiles")
@@ -489,13 +514,270 @@ def render_players_form():
             st.rerun()
 
 
+def render_players_tab():
+    """Tournament Players: history, new-event inputs, then event results."""
+    render_checked_events_panel()
+    st.divider()
+    st.subheader("New events")
+    source = st.radio(
+        "New event source", ["🔗 Tournament link", "🔎 Search tournaments"],
+        horizontal=True, key="new_event_source", label_visibility="collapsed",
+    )
+    if source == "🔗 Tournament link":
+        render_players_form()
+    else:
+        render_finder_tab()
+
+    st.divider()
+    st.subheader("Event Result")
+    render_event_results()
+
+
+def render_direct_result(res):
+    """Render the direct tournament-link result with refresh/correction."""
+    def _refresh():
+        st.session_state.force_refresh = set(res.get("usta_ids") or [])
+        st.session_state._run_pending = True
+
+    def _reload():
+        st.session_state.force_refresh = set()
+        st.session_state._run_pending = True
+
+    def _correct(usta_id, new_utr):
+        save_mapping(usta_id, new_utr, match_method="manual_correct", confidence=1.0)
+        try:
+            UTRScraper().get_player_profile(new_utr)
+        except Exception:
+            pass
+        st.session_state.force_refresh = set()
+        st.session_state._run_pending = True
+        st.rerun()
+
+    render_result_view(
+        res, res.get("tournament_id"), res.get("event_id"),
+        res.get("event_label") or res.get("division"), "players",
+        on_refresh=_refresh, on_correct=_correct, on_reload=_reload,
+    )
+
+
+def _find_report_path(event):
+    path = event.get("report_path")
+    if path and os.path.exists(path):
+        return path
+    guid8 = str(event.get("tournament_id") or "")[:8].lower()
+    if not guid8:
+        return None
+    try:
+        files = os.listdir(DATA_DIR)
+    except OSError:
+        return None
+    eid = str(event.get("event_id") or "")[:8].lower()
+    label = event.get("event_label") or ""
+    safe_label = re.sub(r"[^a-zA-Z0-9]+", "_", label).strip("_").lower()
+    best = None
+    best_time = 0
+    for fn in files:
+        low = fn.lower()
+        if not low.endswith(".tsv") or guid8 not in low:
+            continue
+        if eid:
+            if eid not in low:
+                continue
+        elif safe_label:
+            if safe_label not in low.replace("-", "_"):
+                continue
+        else:
+            continue
+        full = os.path.join(DATA_DIR, fn)
+        try:
+            mtime = os.path.getmtime(full)
+        except OSError:
+            continue
+        if mtime > best_time:
+            best, best_time = full, mtime
+    return best
+
+
+def _load_saved_result(event):
+    path = _find_report_path(event)
+    if not path:
+        return None
+    try:
+        df = pd.read_csv(path, sep="\t")
+    except Exception:
+        return None
+    meta = event.get("result_meta") or {}
+    label = event.get("event_label") or meta.get("event_label") or ""
+    ranking_label = (meta.get("ranking_label")
+                     or short_ranking_label(label) or "Rank Pts")
+    if ranking_label not in df.columns:
+        alt = next((c for c in df.columns
+                    if c == "Rank Pts" or str(c).lower().endswith("rank")), None)
+        if alt:
+            ranking_label = alt
+    return {
+        "df": df,
+        "fname": os.path.basename(path),
+        "out_path": path,
+        "ranking_label": ranking_label,
+        "player_selection": meta.get("player_selection"),
+        "draw_limit": meta.get("draw_limit"),
+        "flighted": meta.get(
+            "flighted",
+            "flighted" in str(event.get("tournament_name") or "").lower()),
+        "usta_ids": (df["USTA ID"].astype(str).tolist()
+                     if "USTA ID" in df.columns else []),
+        "tournament_id": event.get("tournament_id"),
+        "event_id": event.get("event_id") or meta.get("event_id"),
+        "event_label": label,
+        "tournament_name": event.get("tournament_name"),
+        "division": label,
+        "cached": True,
+        "last_checked": event.get("last_checked"),
+    }
+
+
+def _latest_saved_event():
+    seen = set()
+    for event in get_checked_events():
+        key = (str(event.get("tournament_id") or "").lower(),
+               str(event.get("event_label") or "").lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        if _find_report_path(event):
+            return event
+    return None
+
+
+def render_cached_result(event, res):
+    """Render a saved TSV result, with refresh-list/profiles actions."""
+    event_key = event.get("event_key") or ""
+    tournament_id = event.get("tournament_id")
+    event_id = event.get("event_id") or (event.get("result_meta") or {}).get("event_id")
+    event_label = event.get("event_label") or "All divisions"
+    cached_runs = st.session_state.get("_cached_runs") or {}
+    current = cached_runs.get(event_key) or res
+
+    if current.get("last_checked"):
+        st.caption(f"Showing saved result checked {current['last_checked']}.")
+    elif event.get("last_checked"):
+        st.caption(f"Showing saved result checked {event['last_checked']}.")
+
+    def _run(force_profiles):
+        ids = set(current["df"]["USTA ID"].astype(str)) if "USTA ID" in current["df"] else set()
+        with st.spinner("Refreshing player list..."):
+            if event_id:
+                ev = {"id": event_id, "label": event_label,
+                      "level": event.get("level"),
+                      "division": event.get("division") or {}}
+                new_res = run_event(
+                    tournament_id, ev, progress=lambda m: None,
+                    force_refresh_ids=ids if force_profiles else None)
+            else:
+                division = "" if event_label in ("All divisions", "") else event_label
+                new_res = run_division(
+                    tournament_id, division, progress=lambda m: None,
+                    force_refresh_ids=ids if force_profiles else None)
+        st.session_state._cached_runs = {
+            **(st.session_state.get("_cached_runs") or {}), event_key: new_res}
+        st.rerun()
+
+    def _correct(usta_id, new_utr):
+        save_mapping(usta_id, new_utr, match_method="manual_correct", confidence=1.0)
+        try:
+            UTRScraper().get_player_profile(new_utr)
+        except Exception:
+            pass
+        _run(False)
+
+    render_result_view(
+        current, tournament_id, event_id, event_label,
+        key_prefix=f"cached_{event_key}",
+        on_refresh=lambda: _run(True),
+        on_correct=_correct,
+        on_reload=lambda: _run(False),
+    )
+
+
+def render_event_results():
+    """Event Result area: one tab per direct/Finder/saved event."""
+    entries = []
+    live_keys = set()
+    last = st.session_state.get("last_run")
+    if last:
+        name = last.get("tournament_name") or ""
+        event_label = last.get("event_label") or last.get("division") or "Result"
+        label = f"{name} — {event_label}".strip(" —")
+        entries.append({"kind": "direct", "res": last,
+                        "label": label or "Tournament link result"})
+        live_keys.add((str(last.get("tournament_id") or "").lower(),
+                       normalize_event_label(event_label)))
+
+    runs = st.session_state.get("_finder_runs") or {}
+    picked = st.session_state.get("_finder_selected") or []
+    for p in picked:
+        res = runs.get(p.get("key"))
+        if res and res.get("ok"):
+            entries.append({
+                "kind": "finder", "res": res, "item": p,
+                "label": f"{p.get('name')} — {p.get('label')}",
+            })
+            live_keys.add((str(p.get("tid") or "").lower(),
+                           normalize_event_label(p.get("label") or "")))
+
+    cached_events = list(st.session_state.get("_cached_events") or [])
+    if not entries and not cached_events:
+        latest = _latest_saved_event()
+        if latest:
+            cached_events = [latest]
+    for event in cached_events:
+        key = (str(event.get("tournament_id") or "").lower(),
+               normalize_event_label(event.get("event_label") or ""))
+        if key in live_keys:
+            continue
+        res = ((st.session_state.get("_cached_runs") or {}).get(
+                   event.get("event_key")) or _load_saved_result(event))
+        if not res:
+            continue
+        entries.append({
+            "kind": "cached", "res": res, "event": event,
+            "label": f"Saved: {event.get('tournament_name') or ''} — "
+                     f"{event.get('event_label') or ''}",
+        })
+
+    if not entries:
+        st.info("Run a tournament/event, or pick a saved result from the history.")
+        return
+
+    labels = [e["label"] for e in entries]
+    seen = {}
+    for i, label in enumerate(labels):
+        seen[label] = seen.get(label, 0) + 1
+        if seen[label] > 1:
+            labels[i] = f"{label} ({seen[label]})"
+
+    for tab, entry in zip(st.tabs(labels), entries):
+        with tab:
+            res = entry["res"]
+            if entry["kind"] == "finder":
+                if res.get("rate_limited"):
+                    st.warning("UTR was rate-limited during this run; cached ratings "
+                               "were used where available.")
+                render_event_result(res, entry["item"])
+            elif entry["kind"] == "cached":
+                render_cached_result(entry["event"], res)
+            else:
+                render_direct_result(res)
+
+
 def render_results_panel(df, fname, ranking_label, key_prefix, out_path=None,
                          on_refresh=None, on_correct=None,
                          player_selection=None, draw_limit=None, flighted=False):
     """Shared results view: toolbar, sortable pinned table, downloads, correction."""
     if on_refresh:
         c_ref, c_tsv, c_xlsx, _ = st.columns([1.5, 1, 1, 5])
-        if c_ref.button("⟳ Refresh All", type="secondary", key=f"{key_prefix}_refresh"):
+        if c_ref.button("⟳ Refresh profiles", type="secondary", key=f"{key_prefix}_refresh"):
             on_refresh()
             st.rerun()
         tsv_col, xlsx_col = c_tsv, c_xlsx
@@ -697,8 +979,8 @@ FINDER_DEFAULT_RADIUS = {
     "Level 1": 100, "Level 2": 100,
     "Level 3 Open": 100, "Level 3 Closed": 100,
     "Level 4 Open": 60, "Level 4 Closed": 60,
-    "Level 5 Open": 40, "Level 5 Closed": 40,
-    "Level 6": 25, "Level 7": 15,
+    "Level 5 Open": 150, "Level 5 Closed": 150,
+    "Level 6": 80, "Level 7": 30,
 }
 
 
@@ -741,13 +1023,40 @@ def render_event_result(res, item):
         st.session_state._finder_runs[item["key"]] = new_res
         st.rerun()
 
-    render_results_panel(
-        res["df"], res.get("fname", "report.tsv"), res["ranking_label"],
-        key_prefix=f"finder_{item['key_slug']}", out_path=res.get("out_path"),
-        on_refresh=None, on_correct=_correct,
-        player_selection=res.get("player_selection"),
-        draw_limit=res.get("draw_limit"),
-        flighted=res.get("flighted", False),
+    def _refresh():
+        ids = set(res["df"]["USTA ID"].astype(str))
+        with st.spinner("Refreshing event..."):
+            if item.get("kind") == "division":
+                new_res = run_division(
+                    item["tid"], item.get("division", ""),
+                    progress=lambda m: None, force_refresh_ids=ids)
+            else:
+                new_res = run_event(
+                    item["tid"], item.get("event") or {},
+                    progress=lambda m: None, force_refresh_ids=ids)
+        st.session_state._finder_runs[item["key"]] = new_res
+        st.rerun()
+
+    def _reload():
+        with st.spinner("Refreshing player list..."):
+            if item.get("kind") == "division":
+                new_res = run_division(item["tid"], item.get("division", ""),
+                                       progress=lambda m: None)
+            else:
+                new_res = run_event(item["tid"], item.get("event") or {},
+                                    progress=lambda m: None)
+        st.session_state._finder_runs[item["key"]] = new_res
+        st.rerun()
+
+    event_id = ((item.get("event") or {}).get("id")
+                or res.get("event_id"))
+    event_label = ((item.get("event") or {}).get("label")
+                   or res.get("event_label")
+                   or item.get("label"))
+    render_result_view(
+        res, item["tid"], event_id, event_label,
+        key_prefix=f"finder_{item['key_slug']}",
+        on_refresh=_refresh, on_correct=_correct, on_reload=_reload,
     )
 
 
@@ -773,59 +1082,12 @@ def render_checked_events_panel():
         for e in ordered:
             labels[checked_event_label(e)] = e
 
-        chosen = st.multiselect("Select checks to re-run", list(labels.keys()),
+        chosen = st.multiselect("Select events to view", list(labels.keys()),
                                 key="finder_history_select")
-        if st.button("Re-run selected", key="finder_history_run"):
-            if not chosen:
-                st.warning("Select at least one.")
-            else:
-                usta = USTAScraper()
-                utr = UTRScraper()
-                runs = {}
-                picked = []
-                status = st.status("Re-running selected...", expanded=True)
-                for i, label in enumerate(chosen):
-                    e = labels[label]
-                    tid = e.get("tournament_id")
-                    if e.get("event_id"):
-                        ev = {"id": e.get("event_id"), "label": e.get("event_label"),
-                              "division": e.get("division") or {}, "level": e.get("level")}
-                        status.write(f"[{i+1}/{len(chosen)}] {label}")
-                        res = run_event(tid, ev, progress=status.write, usta=usta, utr=utr)
-                        key = (tid, e.get("event_id"))
-                        item = {"kind": "event", "tid": tid, "key": key,
-                                "key_slug": f"{tid}_{e.get('event_id')}",
-                                "name": e.get("tournament_name"),
-                                "label": e.get("event_label"),
-                                "event": ev, "division": ""}
-                    else:
-                        division_label = e.get("event_label") or "All divisions"
-                        division = "" if division_label in ("All divisions",) else division_label
-                        status.write(f"[{i+1}/{len(chosen)}] {label}")
-                        res = run_division(tid, division, progress=status.write,
-                                           usta=usta, utr=utr)
-                        key = (tid, f"division:{division_label}")
-                        item = {"kind": "division", "tid": tid, "key": key,
-                                "key_slug": f"{tid}_div_{re.sub(r'[^A-Za-z0-9]+', '_', division_label)}",
-                                "name": e.get("tournament_name"),
-                                "label": division_label,
-                                "event": None, "division": division}
-                    runs[key] = res
-                    picked.append(item)
-                    if res.get("ok"):
-                        newc = res.get("new_count") or 0
-                        suffix = f", {newc} new" if newc else ""
-                        status.write(f"  -> {len(res['df'])} players{suffix}")
-                    else:
-                        status.write(f"  x {res.get('error')}")
-                st.session_state._finder_runs = runs
-                st.session_state._finder_selected = picked
-                status.update(label="Done", state="complete", expanded=False)
-                st.rerun()
+        st.session_state._cached_events = [labels[l] for l in chosen]
 
 
 def render_finder_tab():
-    st.subheader("Tournament Finder")
     st.caption("Search USTA junior tournaments by ZIP; each level has its own radius.")
 
     results = sorted(st.session_state.get("_finder_results") or [], key=tournament_sort_key)
@@ -915,8 +1177,6 @@ def render_finder_tab():
                 st.rerun()
     details = st.session_state.get("_finder_details") or {}
 
-    render_checked_events_panel()
-
     if results:
         st.divider()
         st.write(f"**{len(results)} tournaments** (sorted by date, level, then distance)")
@@ -978,35 +1238,190 @@ def render_finder_tab():
                 status.update(label="Done", state="complete", expanded=False)
                 st.rerun()
 
-    runs = st.session_state.get("_finder_runs") or {}
-    picked = st.session_state.get("_finder_selected") or []
-    if picked and runs:
-        st.divider()
-        st.subheader("Selected event results")
-        labels = [f"{p.get('name')} — {p.get('label')}" for p in picked]
-        tabs = st.tabs(labels)
-        for tab, item in zip(tabs, picked):
-            with tab:
-                res = runs.get(item.get("key"))
-                if not res or not res.get("ok"):
-                    st.error((res or {}).get("error", "Run failed"))
-                    continue
-                if res.get("rate_limited"):
-                    st.warning("UTR was rate-limited during this run; cached ratings were used where available.")
-                render_event_result(res, item)
+
+def render_draw_for_event(tournament_id, event_id, event_label, key_prefix):
+    data_key = f"_draw_data_{tournament_id}_{event_id}"
+    auth_key = f"_draw_auth_{tournament_id}"
+    st.caption(f"Published draw for {event_label}. WTN comes from the draw; "
+               "UTR is read from the local cache.")
+
+    data = st.session_state.get(data_key)
+    if data:
+        if st.button("⟳ Refresh draw", key=f"{key_prefix}_refresh_draw"):
+            with st.status("Refreshing draw from USTA...", expanded=True) as status:
+                try:
+                    st.session_state[data_key] = fetch_event_draw(
+                        tournament_id, event_id, force=True)
+                    st.session_state.pop(auth_key, None)
+                    status.update(label="Draw refreshed", state="complete",
+                                  expanded=False)
+                except DrawAuthError:
+                    st.session_state[auth_key] = True
+                    status.update(label="PlayTennis sign-in required",
+                                  state="error", expanded=False)
+                except Exception as e:
+                    status.update(label="Draw refresh failed", state="error",
+                                  expanded=False)
+                    st.error(f"Could not refresh draw: {e}")
+            data = st.session_state.get(data_key)
+
+    if st.session_state.get(auth_key):
+        st.warning("Draws require a signed-in USTA / PlayTennis session. "
+                   "The normal sidebar login only covers USTA profiles.")
+        if st.button("Sign in to USTA / PlayTennis",
+                     key=f"{key_prefix}_signin_draw"):
+            with st.spinner("Waiting for sign-in in the browser..."):
+                ok = signin_playtennis(tournament_id)
+            if ok:
+                try:
+                    st.session_state[data_key] = fetch_event_draw(
+                        tournament_id, event_id, force=True)
+                    st.session_state.pop(auth_key, None)
+                except Exception as e:
+                    st.error(f"Signed in, but draw fetch failed: {e}")
+                st.rerun()
+            else:
+                st.error("Sign-in was not detected. Complete the login in the browser and retry.")
+        return
+
+    if not data:
+        if st.button("Show draw", type="primary", key=f"{key_prefix}_load_draw"):
+            with st.status("Fetching published draw...", expanded=True) as status:
+                try:
+                    st.session_state[data_key] = fetch_event_draw(tournament_id, event_id)
+                    st.session_state.pop(auth_key, None)
+                    status.update(label="Draw loaded", state="complete", expanded=False)
+                except DrawAuthError:
+                    st.session_state[auth_key] = True
+                    status.update(label="PlayTennis sign-in required",
+                                  state="error", expanded=False)
+                except Exception as e:
+                    status.update(label="Draw fetch failed", state="error", expanded=False)
+                    st.error(f"Could not load draw: {e}")
+            data = st.session_state.get(data_key)
+        if not data:
+            st.caption("Click **Show draw** to fetch this event's published bracket.")
+            return
+
+    if data.get("cached_at"):
+        st.caption(f"Cached draw from {data['cached_at']}. Use **Refresh draw** "
+                   "to pull the latest from USTA.")
+
+    st.caption("Player row colour = combined strength within this event "
+               "(green = stronger; higher UTR / lower WTN).")
+
+    if str((data.get("event") or {}).get("id")) != str(event_id):
+        st.warning("The cached draw is for a different event; click **Load draw** again.")
+        return
+
+    missing = missing_utr_players(data)
+    if missing:
+        col_btn, col_note = st.columns([1.4, 4])
+        if col_btn.button(f"Fetch missing UTRs ({len(missing)})",
+                          key=f"{key_prefix}_fetch_utr"):
+            status = col_note.status(
+                f"Matching {len(missing)} player(s)...", expanded=True)
+            updated, skipped, rate_limited = fetch_missing_utrs(
+                data, progress=status.write)
+            status.update(
+                label=f"UTR updated for {updated}; skipped {skipped}",
+                state="complete", expanded=False)
+            if rate_limited:
+                st.warning("UTR rate limit hit; wait for the cooldown and retry.")
+            st.rerun()
+        col_note.caption("UTR values are cached; this button tries to match missing players.")
+    else:
+        st.caption("WTN comes from the draw; UTR is read from the local cache.")
+
+    draws = data.get("draws") or []
+    if not draws:
+        st.info("No published draw found for this event.")
+        return
+
+    dark = _theme_is_dark()
+    tab_labels = [f"Flight {d.get('name')}" if len(draws) > 1 else f"Draw {d.get('name')}"
+                  for d in draws]
+    for tab, draw in zip(st.tabs(tab_labels), draws):
+        with tab:
+            st.markdown(f"**{data['event'].get('name')} — {draw.get('name')}**")
+            structures = draw.get("structures") or []
+            if not structures:
+                st.info("No bracket structure available.")
+                continue
+            main_idx = next(
+                (i for i, s in enumerate(structures)
+                 if str(s.get("stage") or "").upper() == "MAIN"), 0)
+            s_idx = st.selectbox(
+                "Bracket", range(len(structures)), index=main_idx,
+                format_func=lambda i: (
+                    f"{structures[i].get('name')} "
+                    f"({str(structures[i].get('stage') or '').replace('_', ' ').title()})"),
+                key=f"{key_prefix}_struct_{draw.get('id')}",
+            )
+            structure = structures[s_idx]
+            if not structure.get("rounds"):
+                st.info("This bracket has no published matches yet.")
+            else:
+                st.html(build_draw_html(draw, structure, dark=dark,
+                                        scale_draws=draws))
+            if draw.get("updated_at"):
+                st.caption(f"Draw updated {draw['updated_at']}")
+
+
+def render_result_view(res, tournament_id, event_id, event_label, key_prefix,
+                       on_refresh=None, on_correct=None, on_reload=None):
+    """Shared result layout: player list plus the draw view for a specific event."""
+    show_draw = bool(event_id and tournament_id)
+
+    if on_reload:
+        if st.button("⟳ Refresh list", key=f"{key_prefix}_reload_list"):
+            on_reload()
+            st.rerun()
+
+    if tournament_id and not event_id:
+        st.caption("Draw view needs a specific division/event. Results for "
+                   "**All divisions** don't map to one draw.")
+
+    labels = ["Player list", "Draw"] if show_draw else ["Player list"]
+    view = st.radio(
+        "Result view", labels, horizontal=True,
+        key=f"{key_prefix}_result_view", label_visibility="collapsed",
+    ) if show_draw else "Player list"
+
+    if view == "Draw":
+        render_draw_for_event(tournament_id, event_id,
+                              event_label or "Event", key_prefix)
+    else:
+        render_results_panel(
+            res["df"], res.get("fname", "report.tsv"),
+            res.get("ranking_label", "Rank Pts"),
+            key_prefix=key_prefix, out_path=res.get("out_path"),
+            on_refresh=on_refresh, on_correct=on_correct,
+            player_selection=res.get("player_selection"),
+            draw_limit=res.get("draw_limit"),
+            flighted=res.get("flighted", False),
+        )
 
 
 @st.fragment(run_every=1)
 def render_utr_rate_limit_banner():
-    """Live countdown while UTR API queries are halted (auto-updates every second)."""
-    if not UTRScraper.is_rate_limited():
+    """Live UTR status banner (429 cooldown or rounded-rating degradation)."""
+    if UTRScraper.is_rate_limited():
+        remaining = UTRScraper.rate_limit_remaining()
+        st.warning(
+            "**UTR API rate limit active.** All UTR API queries are halted for "
+            f"**{format_duration(remaining)}**. Cached UTR data is still shown where available.",
+            icon="⏸️",
+        )
         return
-    remaining = UTRScraper.rate_limit_remaining()
-    st.warning(
-        "**UTR API rate limit active.** All UTR API queries are halted for "
-        f"**{format_duration(remaining)}**. Cached UTR data is still shown where available.",
-        icon="⏸️",
-    )
+    if UTRScraper.is_precision_degraded():
+        st.warning(
+            "**UTR's profile endpoint is returning rounded ratings** (`5.xx`). "
+            "The app falls back to the search endpoint for precise decimals and "
+            "keeps cached precise values. If a value still shows `x.00`, "
+            "refresh profiles or retry later.",
+            icon="⚠️",
+        )
 
 
 # ── Session state ──────────────────────────────────────────────────
@@ -1129,6 +1544,10 @@ if st.session_state._run_pending:
         else:
             st.session_state.force_refresh = set()
             status.update(label="Complete!", state="complete", expanded=False)
+            try:
+                tournament_guid = USTAScraper.extract_guid(tournament)
+            except Exception:
+                tournament_guid = tournament
             st.session_state.last_run = {
                 "df": res["df"],
                 "fname": res["fname"],
@@ -1138,6 +1557,10 @@ if st.session_state._run_pending:
                 "player_selection": res.get("player_selection"),
                 "draw_limit": res.get("draw_limit"),
                 "flighted": res.get("flighted", False),
+                "tournament_id": tournament_guid,
+                "tournament_name": res.get("tournament_name"),
+                "event_id": res.get("event_id"),
+                "event_label": res.get("event_label"),
             }
             st.session_state._active_tab = "🎾 Tournament Players"
             st.rerun()
@@ -1148,9 +1571,8 @@ if st.session_state._run_pending:
 # ── Main tabs ───────────────────────────────────────────────────────
 TAB_GUIDE = "📖 User Guide"
 TAB_TOURNAMENT = "🎾 Tournament Players"
-TAB_FINDER = "🔎 Tournament Finder"
 TAB_BOOTSTRAP = "🧩 Bootstrap Pairs"
-_TABS = [TAB_GUIDE, TAB_TOURNAMENT, TAB_FINDER, TAB_BOOTSTRAP]
+_TABS = [TAB_GUIDE, TAB_TOURNAMENT, TAB_BOOTSTRAP]
 
 try:
     _mapping_count = count_mappings()
@@ -1174,37 +1596,6 @@ st.session_state._active_tab = st.radio(
 if st.session_state._active_tab == TAB_GUIDE:
     render_user_guide()
 elif st.session_state._active_tab == TAB_TOURNAMENT:
-    render_players_form()
-elif st.session_state._active_tab == TAB_FINDER:
-    render_finder_tab()
+    render_players_tab()
 elif st.session_state._active_tab == TAB_BOOTSTRAP:
     render_bootstrap_tab()
-
-if (st.session_state._active_tab == TAB_TOURNAMENT
-        and st.session_state.last_run is not None):
-    _run = st.session_state.last_run
-
-    def _players_refresh():
-        st.session_state.force_refresh = set(_run["usta_ids"])
-        st.session_state._run_pending = True
-
-    def _players_correct(usta_id, new_utr):
-        save_mapping(usta_id, new_utr, match_method="manual_correct", confidence=1.0)
-        try:
-            UTRScraper().get_player_profile(new_utr)
-        except Exception:
-            pass
-        st.session_state.force_refresh = set()
-        st.session_state._run_pending = True
-        st.rerun()
-
-    render_results_panel(
-        _run["df"], _run["fname"], _run.get("ranking_label", "Rank Pts"),
-        "players", out_path=_run.get("out_path"),
-        on_refresh=_players_refresh, on_correct=_players_correct,
-        player_selection=_run.get("player_selection"),
-        draw_limit=_run.get("draw_limit"),
-        flighted=_run.get("flighted", False),
-    )
-elif st.session_state._active_tab == TAB_TOURNAMENT:
-    st.info("No tournament loaded yet. Enter a tournament above and click **Run**.")

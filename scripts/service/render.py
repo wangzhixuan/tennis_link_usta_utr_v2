@@ -20,6 +20,51 @@ LEVEL_COLORS = {
 UNKNOWN_LEVEL_COLOR = "#607d8b"
 
 
+def combined_strength(wtn, utr):
+    """0..1 combined strength: higher UTR and lower WTN are stronger."""
+    values = []
+    try:
+        if utr is not None:
+            values.append(max(0.0, min(1.0, (float(utr) - 1.0) / 15.5)))
+    except (TypeError, ValueError):
+        pass
+    try:
+        if wtn is not None:
+            values.append(max(0.0, min(1.0, (40.0 - float(wtn)) / 39.0)))
+    except (TypeError, ValueError):
+        pass
+    if not values:
+        return None
+    return sum(values) / len(values)
+
+
+def _lerp_color(c1, c2, t):
+    t = max(0.0, min(1.0, t))
+    return tuple(int(round(a + (b - a) * t)) for a, b in zip(c1, c2))
+
+
+def _text_on(rgb):
+    r, g, b = rgb
+    luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+    return "#ffffff" if luminance < 0.55 else "#1f1f1f"
+
+
+def strength_rgb(strength, dark=False, minimum=None, maximum=None):
+    """RGB tuple for a strength, optionally normalized to [minimum, maximum]."""
+    neutral = (28, 28, 36) if dark else (248, 250, 249)
+    strong = (67, 160, 71) if dark else (46, 125, 50)
+    if strength is None:
+        return neutral
+    if minimum is not None and maximum is not None and maximum > minimum:
+        strength = (strength - minimum) / (maximum - minimum)
+    return _lerp_color(neutral, strong, strength)
+
+
+def strength_color(strength, dark=False):
+    """Neutral -> green background for a 0..1 strength."""
+    return f"rgb{strength_rgb(strength, dark)}"
+
+
 def format_duration(seconds):
     """Format a number of seconds as 'X min Y sec'."""
     try:
@@ -237,6 +282,156 @@ def short_ranking_label(division):
     if age:
         return f"U{age} Rank"
     return None
+
+
+def build_draw_html(draw, structure, dark=False, scale_draws=None):
+    """Render one normalized draw structure as a horizontal bracket with WTN/UTR."""
+    scale_draws = scale_draws or [draw]
+    strengths = []
+    for scale_draw in scale_draws:
+        for scale_structure in scale_draw.get("structures") or []:
+            for scale_round in scale_structure.get("rounds") or []:
+                for scale_match in scale_round.get("matches") or []:
+                    for scale_side in scale_match.get("sides") or []:
+                        value = combined_strength(scale_side.get("wtn"),
+                                                  scale_side.get("utr"))
+                        if value is not None:
+                            strengths.append(value)
+    strength_min = min(strengths) if strengths else None
+    strength_max = max(strengths) if strengths else None
+    if (strength_min is not None and strength_max is not None
+            and strength_max - strength_min < 0.01):
+        strength_min = strength_max = None
+
+    def esc(value):
+        return html.escape(str(value)) if value is not None else ""
+
+    def fmt_num(value, digits):
+        try:
+            f = float(value)
+            return f"{f:.{digits}f}"
+        except (TypeError, ValueError):
+            return "—"
+
+    def player_row(side, winner):
+        name = side.get("name") or "TBD"
+        tbd = name in ("TBD", "Bye")
+        cls = "tl-draw-player"
+        if winner:
+            cls += " tl-draw-winner"
+        if tbd:
+            cls += " tl-draw-tbd"
+        seed = side.get("seed")
+        seed_html = f"<span class='tl-draw-seed'>[{esc(seed)}]</span> " if seed else ""
+        usta_id = side.get("usta_id")
+        if usta_id and not tbd:
+            name_html = (f"<a href='https://www.usta.com/en/home/play/player-search/profile.html"
+                         f"#?uaid={esc(usta_id)}' target='_blank'>{esc(name)}</a>")
+        else:
+            name_html = esc(name)
+        wtn = side.get("wtn")
+        utr = side.get("utr")
+        strength = combined_strength(wtn, utr)
+        bg_rgb = strength_rgb(strength, dark, strength_min, strength_max)
+        text_color = _text_on(bg_rgb)
+        if tbd:
+            ratings = ""
+        else:
+            ratings = (
+                "<span class='tl-draw-ratings'>"
+                f"<span class='tl-draw-wtn'>WTN {fmt_num(wtn, 1)}</span>"
+                f"<span class='tl-draw-utr'>UTR {fmt_num(utr, 2)}</span>"
+                "</span>"
+            )
+        score = side.get("_score") or ""
+        return (f"<div class='{cls}' style='background:rgb{bg_rgb};"
+                f"color:{text_color}'>"
+                f"<span class='tl-draw-name'>{seed_html}{name_html}</span>"
+                f"{ratings}<span class='tl-draw-score'>{esc(score)}</span></div>")
+
+    rounds_html = []
+    for rnd in structure.get("rounds") or []:
+        matches_html = []
+        for match in rnd.get("matches") or []:
+            sides = list(match.get("sides") or [])
+            sides += [{"side": 0, "name": "TBD"}] * (2 - len(sides))
+            sides[0]["_score"] = match.get("score_side1") or ""
+            sides[1]["_score"] = match.get("score_side2") or ""
+            winner_side = match.get("winner_side")
+            schedule = match.get("schedule") or {}
+            meta_bits = []
+            if schedule.get("date"):
+                meta_bits.append(str(schedule["date"])[5:])
+            if schedule.get("time"):
+                meta_bits.append(str(schedule["time"]))
+            if schedule.get("venue"):
+                meta_bits.append(str(schedule["venue"]))
+            status = match.get("status")
+            if status and status not in ("COMPLETED", "SCHEDULED"):
+                meta_bits.append(status.replace("_", " ").title())
+            meta = " · ".join(meta_bits)
+            matches_html.append(
+                "<div class='tl-draw-match'>"
+                + player_row(sides[0], winner_side == 1)
+                + player_row(sides[1], winner_side == 2)
+                + (f"<div class='tl-draw-meta'>{esc(meta)}</div>" if meta else "")
+                + "</div>"
+            )
+        rounds_html.append(
+            "<div class='tl-draw-round'>"
+            f"<div class='tl-draw-round-title'>{esc(rnd.get('name'))}</div>"
+            "<div class='tl-draw-matches'>" + "".join(matches_html) + "</div></div>"
+        )
+
+    wrapper_cls = "tl-draw-wrap tl-dark" if dark else "tl-draw-wrap"
+    style = """
+    <style>
+    .tl-draw-wrap {
+        --d-border:#e3e3e8; --d-surface:#fff; --d-head:#f6f6f8; --d-text:#1f1f1f;
+        --d-muted:#777; --d-link:#1a73e8; --d-winner:#e8f5e9; --d-winner-border:#2e7d32;
+        --d-wtn:#e8f0fe; --d-wtn-text:#1a4b8c; --d-utr:#fff4e5; --d-utr-text:#7a4b00;
+        --d-badge:#f1f3f4;
+    }
+    .tl-draw-wrap.tl-dark {
+        --d-border:#3a3a45; --d-surface:#1a1a22; --d-head:#262730; --d-text:#e6e6eb;
+        --d-muted:#9aa0a6; --d-link:#8ab4f8; --d-winner:#173322; --d-winner-border:#4caf50;
+        --d-wtn:#16263d; --d-wtn-text:#a8c7fa; --d-utr:#3a2c16; --d-utr-text:#fdd663;
+        --d-badge:#262730;
+    }
+    .tl-draw-wrap { overflow-x:auto; border:1px solid var(--d-border); border-radius:10px;
+        background:var(--d-surface); color:var(--d-text); padding:10px; }
+    .tl-draw { display:flex; gap:18px; min-width:max-content; }
+    .tl-draw-round { flex:0 0 280px; display:flex; flex-direction:column; }
+    .tl-draw-round-title { position:sticky; top:0; background:var(--d-head); padding:7px 10px;
+        border-radius:6px; font-weight:700; margin-bottom:10px; }
+    .tl-draw-matches { display:flex; flex-direction:column; justify-content:space-around;
+        gap:12px; flex:1; }
+    .tl-draw-match { border:1px solid var(--d-border); border-radius:8px; overflow:hidden;
+        background:var(--d-surface); }
+    .tl-draw-player { display:flex; align-items:center; gap:6px; padding:6px 8px;
+        font-size:13px; box-shadow:inset 0 0 0 1px var(--d-border); }
+    .tl-draw-player + .tl-draw-player { border-top:1px solid var(--d-border); }
+    .tl-draw-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; }
+    .tl-draw-name a { color:inherit; text-decoration:underline; }
+    .tl-draw-seed { color:inherit; opacity:0.7; font-weight:700; }
+    .tl-draw-ratings { display:flex; gap:4px; flex-wrap:wrap; }
+    .tl-draw-wtn, .tl-draw-utr { font-size:10.5px; padding:1px 5px; border-radius:8px; }
+    .tl-draw-wtn { background:var(--d-wtn); color:var(--d-wtn-text); }
+    .tl-draw-utr { background:var(--d-utr); color:var(--d-utr-text); }
+    .tl-draw-score { min-width:58px; text-align:right; font-variant-numeric:tabular-nums; }
+    .tl-draw-winner { background:var(--d-winner); font-weight:700; }
+    .tl-draw-winner .tl-draw-name { border-left:3px solid var(--d-winner-border); padding-left:6px; margin-left:-3px; }
+    .tl-draw-tbd { color:var(--d-muted); font-style:italic; }
+    .tl-draw-meta { padding:4px 8px; font-size:10.5px; color:var(--d-muted);
+        background:var(--d-badge); border-top:1px solid var(--d-border); }
+    </style>
+    """
+    return (
+        style
+        + f"<div class='{wrapper_cls}'><div class='tl-draw'>"
+        + "".join(rounds_html)
+        + "</div></div>"
+    )
 
 
 def build_results_html(display_df, col_order, ranking_label,

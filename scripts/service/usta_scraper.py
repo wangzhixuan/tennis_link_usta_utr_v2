@@ -6,7 +6,7 @@ import logging
 import requests
 from typing import Optional
 from playwright.sync_api import sync_playwright
-from scripts.service.db import save_usta_player_profile
+from scripts.service.db import save_usta_player_profile, get_usta_player_profile
 from scripts.service.utr_scraper import PLAYWRIGHT_USER_DIR
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -656,8 +656,23 @@ class USTAScraper:
         )
 
         result = {**info, "rankings": rankings}
+        if not rankings:
+            # The rankings tab sometimes fails to load (or the response is missing).
+            # Keep the previously cached lists instead of blanking the column.
+            existing = get_usta_player_profile(usta_id)
+            if existing and existing.get("ranking_json"):
+                try:
+                    cached = json.loads(existing["ranking_json"])
+                except Exception:
+                    cached = []
+                if cached:
+                    result["rankings"] = cached
+                    logger.warning(
+                        f"Profile for {usta_id} returned no ranking lists; "
+                        f"keeping {len(cached)} cached list(s)."
+                    )
         logger.info(f"Profile saved for {info.get('name')} ({usta_id}): "
-                     f"{len(rankings)} ranking lists, WTN S={info.get('wtn_singles')} D={info.get('wtn_doubles')}")
+                     f"{len(result['rankings'])} ranking lists, WTN S={info.get('wtn_singles')} D={info.get('wtn_doubles')}")
         return result
 
     def fetch_profiles_for_tournament(self, url_or_id: str, target_division: str = None,
