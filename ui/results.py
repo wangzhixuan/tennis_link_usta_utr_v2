@@ -195,7 +195,8 @@ def render_results_panel(df, fname, ranking_label, key_prefix, out_path=None,
                                  "utr_id": str(row["UTR ID"])}
         if player_map:
             col_sel, col_id, col_btn = st.columns([2, 1, 1])
-            selected_label = col_sel.selectbox("Select player", options=list(player_map.keys()),
+            player_labels = sorted(player_map, key=str.lower)
+            selected_label = col_sel.selectbox("Select player", options=player_labels,
                                                key=f"{key_prefix}_fix_player",
                                                label_visibility="collapsed")
             current_utr = player_map[selected_label]["utr_id"]
