@@ -152,7 +152,8 @@ def render_finder_tab():
                     f"{_fmt_short_date(t.get('entry_deadline'))}"
                 )
                 if t.get("url"):
-                    st.markdown(f"[Open on USTA]({t['url']})")
+                    label = "Open on USTA" if t.get("url_exact", True) else "Find on USTA"
+                    st.markdown(f"[{label}]({t['url']})")
                 if not evs:
                     st.caption("No event details available.")
                 for eid, ev in _sorted_events(evs):

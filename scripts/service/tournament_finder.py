@@ -171,12 +171,26 @@ def tournament_sort_key(t):
             dist if dist is not None else 9999)
 
 
+FALLBACK_TOURNAMENTS_URL = "https://playtennis.usta.com/tournaments"
+
+
+def tournament_public_url(item):
+    """Canonical PlayTennis URL: /Competitions/<org-slug>/Tournaments/Overview/<GUID>."""
+    guid = str(item.get("id") or "").strip()
+    slug = str((item.get("organization") or {}).get("urlSegment") or "").strip("/")
+    if guid and slug:
+        return (f"https://playtennis.usta.com/Competitions/{slug}"
+                f"/Tournaments/Overview/{guid.upper()}")
+    return FALLBACK_TOURNAMENTS_URL
+
+
 def _normalize_tournament(item, distance, level):
     loc = item.get("primaryLocation") or {}
     reg = item.get("registrationRestrictions") or {}
-    url = item.get("url") or ""
-    if url and url.startswith("/"):
-        url = "https://playtennis.usta.com" + url
+    guid = str(item.get("id") or "").strip()
+    slug = str((item.get("organization") or {}).get("urlSegment") or "").strip("/")
+    url_exact = bool(guid and slug)
+    url = tournament_public_url(item)
     events = []
     for ev in item.get("events") or []:
         if not ev.get("id"):
@@ -199,6 +213,7 @@ def _normalize_tournament(item, distance, level):
         "state": loc.get("county"),
         "distance": distance,
         "url": url,
+        "url_exact": url_exact,
         "events": events,
     }
 

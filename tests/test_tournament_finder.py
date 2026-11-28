@@ -172,6 +172,20 @@ with patch.object(tf, "geocode_location", return_value=None):
         pass
 print("  PASSED")
 
+print("\n[6/6] Canonical USTA tournament URL...")
+url_item = t_item("2ffdc69d-4372-4071-8f82-8822e4fe06e3", "Cup", "Level 5 Open", L5O)
+url_item["url"] = "/Tournaments/Overview/2ffdc69d-4372-4071-8f82-8822e4fe06e3"
+url_item["organization"] = {"urlSegment": "acecommunitytennis"}
+expected = ("https://playtennis.usta.com/Competitions/acecommunitytennis"
+            "/Tournaments/Overview/2FFDC69D-4372-4071-8F82-8822E4FE06E3")
+assert tf.tournament_public_url(url_item) == expected
+assert tf._normalize_tournament(url_item, 1.0, {"name": "Level 5 Open",
+                                                "id": L5O})["url"] == expected
+no_org = t_item("x", "Cup", "Level 5 Open", L5O)
+no_org["url"] = "/Tournaments/Overview/x"
+assert tf.tournament_public_url(no_org) == tf.FALLBACK_TOURNAMENTS_URL
+print("  PASSED")
+
 print("\n" + "=" * 60)
 print("Tournament Finder: ALL TESTS PASSED")
 print("=" * 60)

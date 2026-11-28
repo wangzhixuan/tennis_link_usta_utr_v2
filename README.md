@@ -192,6 +192,11 @@ results tab, using the same results panel as direct runs (pinned `#`, sort contr
 TSV/Excel downloads, **Refresh list**, **Refresh profiles**, and **Report Wrong Mapping**). For a
 specific event the result view has a **Draw** selector; choose it and click **Show draw**.
 
+Tournament links use PlayTennis's canonical
+`/Competitions/<org-slug>/Tournaments/Overview/<GUID>` URL (uppercase GUID). If the organization
+slug is unavailable, the button falls back to the USTA tournament search page as **Find on USTA**
+instead of a broken 404 link.
+
 For events whose selection is **Top-down by ranking** or **Bottom-up by ranking**, results
 default to ranking-points order (descending or ascending, respectively) and show a
 **provisional cutoff** at the draw limit: shaded rows are currently inside the cutoff, and a
