@@ -125,6 +125,15 @@ dark_html = build_draw_html(draw, main, dark=True)
 assert "tl-draw-wrap tl-dark" in dark_html
 print("  bracket html: PASSED")
 
+print("\n[5/5] Ratings refresh after profile update...")
+db.save_usta_player_profile("U1", "Alice Alpha", wtn_singles=18.8)
+db.save_utr_player_profile("UTR1", "Alice Alpha", city="San Diego", state="CA",
+                           utr_singles=5.55, utr_doubles=4.8)
+apply_utr_ratings(data)
+assert abs(r16["sides"][0]["wtn"] - 18.8) < 1e-6, r16["sides"][0]["wtn"]
+assert abs(r16["sides"][0]["utr"] - 5.55) < 1e-6, r16["sides"][0]["utr"]
+print("  draw WTN/UTR refreshed: PASSED")
+
 import gc
 import sqlite3
 import time

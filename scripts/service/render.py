@@ -75,6 +75,28 @@ def format_duration(seconds):
     return f"{minutes} min {secs} sec"
 
 
+def format_short_date(value):
+    """Return MM-DD for an ISO timestamp/date, or '' when missing/invalid."""
+    if value is None or value == "" or value == "N/A":
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    try:
+        if isinstance(value, datetime.datetime):
+            parsed = value
+        elif isinstance(value, datetime.date):
+            parsed = datetime.datetime.combine(value, datetime.time.min)
+        else:
+            parsed = datetime.datetime.fromisoformat(
+                str(value).replace("Z", "+00:00"))
+        return parsed.strftime("%m-%d")
+    except (TypeError, ValueError):
+        return ""
+
+
 def order_checked_events(events, include_past=False, today=None):
     """
     Order checked events by tournament date: upcoming first (soonest first), then

@@ -1,4 +1,5 @@
 """Fetch and normalize USTA published draws (requires a PlayTennis sign-in)."""
+import datetime
 import json
 import logging
 import time
@@ -336,10 +337,25 @@ def normalize_draw(event_data, meta, tournament_id, event_id):
     }
 
 
+def _as_utc(value):
+    """Parse an ISO timestamp into a naive UTC datetime, or None."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
 def apply_utr_ratings(draw_data):
-    """Refresh UTR fields on an already-normalized draw from the local cache."""
+    """Refresh WTN/UTR fields on an already-normalized draw from the local cache."""
     updated = 0
+    usta_cache, utr_cache = {}, {}
     for draw in draw_data.get("draws") or []:
+        draw_updated = _as_utc(draw.get("updated_at"))
         for structure in draw.get("structures") or []:
             for rnd in structure.get("rounds") or []:
                 for match in rnd.get("matches") or []:
@@ -347,11 +363,25 @@ def apply_utr_ratings(draw_data):
                         usta_id = side.get("usta_id")
                         if not usta_id:
                             continue
+                        if usta_id not in usta_cache:
+                            usta_cache[usta_id] = get_usta_player_profile(usta_id)
+                        usta_profile = usta_cache[usta_id]
+                        profile_wtn = ((usta_profile or {}).get("wtn_singles"))
+                        if profile_wtn is not None:
+                            profile_ts = _as_utc(usta_profile.get("last_updated"))
+                            newer_than_draw = (
+                                draw_updated is None
+                                or (profile_ts is not None and profile_ts > draw_updated)
+                            )
+                            if side.get("wtn") is None or newer_than_draw:
+                                side["wtn"] = profile_wtn
                         mapping = get_mapping(usta_id)
                         if not mapping:
                             continue
                         utr_id = str(mapping.get("utr_id"))
-                        profile = get_utr_player_profile(utr_id)
+                        if utr_id not in utr_cache:
+                            utr_cache[utr_id] = get_utr_player_profile(utr_id)
+                        profile = utr_cache[utr_id]
                         if not profile:
                             continue
                         if side.get("utr_id") != utr_id:

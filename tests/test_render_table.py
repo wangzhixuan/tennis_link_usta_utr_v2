@@ -14,7 +14,16 @@ from scripts.service.render import (
     tournament_header_html, format_duration, order_checked_events,
     checked_event_label, ranking_selection_mode, selection_cutoff,
     selected_by_ranking, flight_assignments, split_withdrawn,
+    format_short_date,
 )
+
+# Profile/UTR dates in the results table (MM-DD, blank when absent)
+assert format_short_date("2026-11-28T11:01:00.503748") == "11-28"
+assert format_short_date("2026-11-28") == "11-28"
+assert format_short_date(None) == ""
+assert format_short_date("N/A") == ""
+assert format_short_date("") == ""
+print("  Profile date formatting: PASSED")
 
 rlabel = "Girls' 14 National Standings List (combined)"
 df = pd.DataFrame([

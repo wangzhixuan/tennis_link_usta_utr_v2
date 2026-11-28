@@ -2,7 +2,7 @@ import streamlit as st
 
 from scripts.service.draws import (DrawAuthError, fetch_event_draw,
                                    signin_playtennis, fetch_missing_utrs,
-                                   missing_utr_players)
+                                   missing_utr_players, apply_utr_ratings)
 from scripts.service.render import build_draw_html
 from ui.theme import is_dark
 
@@ -82,6 +82,7 @@ def render_draw_for_event(tournament_id, event_id, event_label, key_prefix):
         st.warning("The cached draw is for a different event; click **Load draw** again.")
         return
 
+    apply_utr_ratings(data)
     missing = missing_utr_players(data)
     if missing:
         col_btn, col_note = st.columns([1.4, 4])

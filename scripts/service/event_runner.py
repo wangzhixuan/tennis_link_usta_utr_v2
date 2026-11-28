@@ -155,8 +155,9 @@ def _enrich_players(players, division_str, ranking_list_name, ranking_label,
                     and cached.get("wtn_singles_confidence") is not None):
                 cached = None
 
-            if run_profiles and not (
-                    cached and _updated_today(cached.get("last_updated"))):
+            if run_profiles and (
+                    usta_id in force_ids
+                    or not (cached and _updated_today(cached.get("last_updated")))):
                 try:
                     profile = usta.fetch_player_profile(usta_id, headless=headless)
                     if profile:

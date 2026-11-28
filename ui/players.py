@@ -14,6 +14,7 @@ from scripts.service.utr_scraper import UTRScraper
 from ui.auth import check_usta_login, check_utr_login
 from ui.finder import render_finder_tab
 from ui.history import render_checked_events_panel
+from ui.progress import finish_progress, start_progress
 from ui.results import render_event_result, render_result_view
 from ui.state import TAB_TOURNAMENT
 
@@ -87,18 +88,25 @@ def render_players_form():
 
 
 def render_players_tab():
-    """Tournament Players: history, new-event inputs, then event results."""
-    render_checked_events_panel()
-    st.divider()
-    st.subheader("New events")
-    source = st.radio(
-        "New event source", ["🔗 Tournament link", "🔎 Search tournaments"],
-        horizontal=True, key="new_event_source", label_visibility="collapsed",
+    """Tournament Players: history or new-event inputs, then event results."""
+    view_mode = st.radio(
+        "Events", ["Previously Checked Events", "New Events"],
+        index=0, horizontal=True, key="players_events_view",
     )
-    if source == "🔗 Tournament link":
-        render_players_form()
+    st.divider()
+
+    if view_mode == "Previously Checked Events":
+        render_checked_events_panel()
     else:
-        render_finder_tab()
+        st.subheader("New events")
+        source = st.radio(
+            "New event source", ["🔗 Tournament link", "🔎 Search tournaments"],
+            horizontal=True, key="new_event_source", label_visibility="collapsed",
+        )
+        if source == "🔗 Tournament link":
+            render_players_form()
+        else:
+            render_finder_tab()
 
     st.divider()
     st.subheader("Event Result")
@@ -238,19 +246,28 @@ def render_cached_result(event, res):
 
     def _run(force_profiles):
         ids = set(current["df"]["USTA ID"].astype(str)) if "USTA ID" in current["df"] else set()
-        with st.spinner("Refreshing player list..."):
+        label = "Refreshing profiles..." if force_profiles else "Refreshing player list..."
+        status = st.status(label, expanded=True)
+        bar, progress = start_progress(status)
+        try:
             if event_id:
                 ev = {"id": event_id, "label": event_label,
                       "level": event.get("level"),
                       "division": event.get("division") or {}}
                 new_res = run_event(
-                    tournament_id, ev, progress=lambda m: None,
+                    tournament_id, ev, progress=progress,
                     force_refresh_ids=ids if force_profiles else None)
             else:
                 division = "" if event_label in ("All divisions", "") else event_label
                 new_res = run_division(
-                    tournament_id, division, progress=lambda m: None,
+                    tournament_id, division, progress=progress,
                     force_refresh_ids=ids if force_profiles else None)
+        except Exception as exc:
+            status.update(label=f"Refresh failed: {exc}", state="error",
+                          expanded=True)
+            raise
+        finish_progress(bar, "Profiles refreshed" if force_profiles else "List refreshed")
+        status.update(label="Refresh complete", state="complete", expanded=False)
         st.session_state._cached_runs = {
             **(st.session_state.get("_cached_runs") or {}), event_key: new_res}
         st.rerun()
@@ -360,6 +377,7 @@ def execute_pending_run():
         st.stop()
 
     status = st.status("Starting...", expanded=True)
+    bar, progress = start_progress(status)
     if not check_usta_login():
         st.warning("USTA not logged in - tournament draw may be unavailable.")
     if not check_utr_login():
@@ -373,12 +391,13 @@ def execute_pending_run():
             no_cross_ref=no_cross_ref,
             force_refresh_ids=st.session_state.force_refresh,
             headless=not visible,
-            progress=status.write,
+            progress=progress,
         )
         if not res.get("ok"):
             status.update(label="Error", state="error")
             st.error(res.get("error", "Run failed"))
         else:
+            finish_progress(bar, "Complete")
             st.session_state.force_refresh = set()
             status.update(label="Complete!", state="complete", expanded=False)
             try:

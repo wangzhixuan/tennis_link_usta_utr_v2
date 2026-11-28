@@ -7,9 +7,11 @@ from scripts.service.db import save_mapping
 from scripts.service.event_runner import run_event, run_division
 from scripts.service.render import (build_results_html, ranking_selection_mode,
                                     selection_cutoff, selected_by_ranking,
-                                    flight_assignments, split_withdrawn)
+                                    flight_assignments, split_withdrawn,
+                                    format_short_date)
 from scripts.service.utr_scraper import UTRScraper
 from ui.draws import render_draw_for_event
+from ui.progress import finish_progress, start_progress
 from ui.theme import is_dark
 
 
@@ -84,16 +86,8 @@ def render_results_panel(df, fname, ranking_label, key_prefix, out_path=None,
             flight_map, flight_sizes = flight_assignments(eligible_df, selected_ids)
             show_flights = bool(flight_map)
 
-    def _fmt_ts(val):
-        if val and val != "N/A":
-            try:
-                return datetime.datetime.fromisoformat(val).strftime("%m-%d")
-            except Exception:
-                pass
-        return ""
-
-    display_df["Profile Updated"] = df["Profile Updated"].apply(_fmt_ts)
-    display_df["UTR Updated"] = df["UTR Updated"].apply(_fmt_ts)
+    display_df["Profile Updated"] = df["Profile Updated"].apply(format_short_date)
+    display_df["UTR Updated"] = df["UTR Updated"].apply(format_short_date)
 
     if "Gender" in display_df.columns:
         gender_vals = sorted([g for g in display_df["Gender"].dropna().unique() if g])
@@ -224,46 +218,41 @@ def render_results_panel(df, fname, ranking_label, key_prefix, out_path=None,
 
 def render_event_result(res, item):
     """Render one result in the shared panel; correction re-runs by type."""
+    def _run(force_profiles):
+        ids = set(res["df"]["USTA ID"].astype(str))
+        label = "Refreshing profiles..." if force_profiles else "Refreshing player list..."
+        status = st.status(label, expanded=True)
+        bar, progress = start_progress(status)
+        try:
+            if item.get("kind") == "division":
+                new_res = run_division(
+                    item["tid"], item.get("division", ""),
+                    progress=progress,
+                    force_refresh_ids=ids if force_profiles else None)
+            else:
+                new_res = run_event(
+                    item["tid"], item.get("event") or {},
+                    progress=progress,
+                    force_refresh_ids=ids if force_profiles else None)
+        except Exception as exc:
+            status.update(label=f"Refresh failed: {exc}", state="error",
+                          expanded=True)
+            raise
+        finish_progress(bar, "Profiles refreshed" if force_profiles else "List refreshed")
+        status.update(label="Refresh complete", state="complete", expanded=False)
+        st.session_state._finder_runs[item["key"]] = new_res
+        st.rerun()
+
     def _correct(usta_id, new_utr):
         save_mapping(usta_id, new_utr, match_method="manual_correct", confidence=1.0)
         try:
             UTRScraper().get_player_profile(new_utr)
         except Exception:
             pass
-        with st.spinner("Updating mapping and re-running..."):
-            if item.get("kind") == "division":
-                new_res = run_division(item["tid"], item.get("division", ""),
-                                       progress=lambda m: None)
-            else:
-                new_res = run_event(item["tid"], item.get("event") or {},
-                                    progress=lambda m: None)
-        st.session_state._finder_runs[item["key"]] = new_res
-        st.rerun()
+        _run(False)
 
-    def _refresh():
-        ids = set(res["df"]["USTA ID"].astype(str))
-        with st.spinner("Refreshing event..."):
-            if item.get("kind") == "division":
-                new_res = run_division(
-                    item["tid"], item.get("division", ""),
-                    progress=lambda m: None, force_refresh_ids=ids)
-            else:
-                new_res = run_event(
-                    item["tid"], item.get("event") or {},
-                    progress=lambda m: None, force_refresh_ids=ids)
-        st.session_state._finder_runs[item["key"]] = new_res
-        st.rerun()
-
-    def _reload():
-        with st.spinner("Refreshing player list..."):
-            if item.get("kind") == "division":
-                new_res = run_division(item["tid"], item.get("division", ""),
-                                       progress=lambda m: None)
-            else:
-                new_res = run_event(item["tid"], item.get("event") or {},
-                                    progress=lambda m: None)
-        st.session_state._finder_runs[item["key"]] = new_res
-        st.rerun()
+    _refresh = lambda: _run(True)
+    _reload = lambda: _run(False)
 
     event_id = ((item.get("event") or {}).get("id")
                 or res.get("event_id"))

@@ -10,22 +10,23 @@ def render_checked_events_panel():
         dedupe_checked_events()
         events = get_checked_events()
     except Exception:
-        return
+        events = []
     if not events:
+        st.info("No previously checked events yet.")
         return
 
-    with st.expander(f"Previously checked events ({len(events)})", expanded=False):
-        include_past = st.checkbox("Include past events", value=False,
-                                   key="finder_history_past")
-        ordered = order_checked_events(events, include_past=include_past)
-        if not ordered:
-            st.caption("No upcoming events. Tick 'Include past events' to see older checks.")
-            return
+    st.caption(f"{len(events)} previously checked event(s).")
+    include_past = st.checkbox("Include past events", value=False,
+                               key="finder_history_past")
+    ordered = order_checked_events(events, include_past=include_past)
+    if not ordered:
+        st.caption("No upcoming events. Tick 'Include past events' to see older checks.")
+        return
 
-        labels = {}
-        for e in ordered:
-            labels[checked_event_label(e)] = e
+    labels = {}
+    for e in ordered:
+        labels[checked_event_label(e)] = e
 
-        chosen = st.multiselect("Select events to view", list(labels.keys()),
-                                key="finder_history_select")
-        st.session_state._cached_events = [labels[l] for l in chosen]
+    chosen = st.multiselect("Select events to view", list(labels.keys()),
+                            key="finder_history_select")
+    st.session_state._cached_events = [labels[l] for l in chosen]
