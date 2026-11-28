@@ -22,7 +22,19 @@ a Streamlit web app. Reports export to `data/tournaments/*.tsv`.
 ## Project layout
 
 ```
-app.py                 Streamlit web UI (login, run, browse, fix mappings)
+app.py                 Streamlit entry point: sidebar, navigation, tab routing
+ui/                    Streamlit view modules
+  state.py             Session-state defaults
+  auth.py              USTA/UTR login checks + manual login browser
+  guide.py             User Guide + WTN/UTR band chart
+  players.py           Tournament Players layout, saved results, direct run
+  finder.py            Tournament Finder search/run section
+  results.py           Shared player-list/draw result layout
+  draws.py             Draw viewer
+  history.py           Previously checked events
+  bootstrap.py         Mapping-DB bootstrap tab
+  banners.py           UTR status banners
+  theme.py             Streamlit dark-mode detection
 main.py                CLI: single tournament run + TSV export
 batch_fetch.py         Headless batch refresh of USTA + UTR caches
 monitor.py             Progress monitor for batch_fetch
@@ -31,11 +43,12 @@ scripts/
   service/               Modules used by the web app / CLI runtime
     config.py            .env-driven configuration
     db.py                SQLite schema + cache accessors
+    rankings.py          Shared ranking-list/division helpers
     matcher.py           USTA -> UTR matching heuristics + golden mapping loader
     usta_scraper.py      USTA TennisLink scraper (+ playhistory match API)
     utr_scraper.py       UTR API scraper (JWT-first, no-JWT fallback)
     bootstrap.py         Seed/expand the USTA<->UTR mapping DB from one known pair
-    render.py            Results-table HTML/formatting helpers
+    render.py            Results-table/draw HTML/formatting helpers
     tournament_finder.py USTA tournament search + event details
     event_runner.py      Full enrichment pipeline for one event (Streamlit-free)
     draws.py             Published-draw fetch/parse (PlayTennis auth) + WTN/UTR enrichment
