@@ -14,25 +14,6 @@ def render_draw_for_event(tournament_id, event_id, event_label, key_prefix):
                "UTR is read from the local cache.")
 
     data = st.session_state.get(data_key)
-    if data:
-        if st.button("⟳ Refresh draw", key=f"{key_prefix}_refresh_draw"):
-            with st.status("Refreshing draw from USTA...", expanded=True) as status:
-                try:
-                    st.session_state[data_key] = fetch_event_draw(
-                        tournament_id, event_id, force=True)
-                    st.session_state.pop(auth_key, None)
-                    status.update(label="Draw refreshed", state="complete",
-                                  expanded=False)
-                except DrawAuthError:
-                    st.session_state[auth_key] = True
-                    status.update(label="PlayTennis sign-in required",
-                                  state="error", expanded=False)
-                except Exception as e:
-                    status.update(label="Draw refresh failed", state="error",
-                                  expanded=False)
-                    st.error(f"Could not refresh draw: {e}")
-            data = st.session_state.get(data_key)
-
     if st.session_state.get(auth_key):
         st.warning("Draws require a signed-in USTA / PlayTennis session. "
                    "The normal sidebar login only covers USTA profiles.")
@@ -70,6 +51,25 @@ def render_draw_for_event(tournament_id, event_id, event_label, key_prefix):
         if not data:
             st.caption("Click **Show draw** to fetch this event's published bracket.")
             return
+
+    if data:
+        if st.button("⟳ Refresh draw", key=f"{key_prefix}_refresh_draw"):
+            with st.status("Refreshing draw from USTA...", expanded=True) as status:
+                try:
+                    st.session_state[data_key] = fetch_event_draw(
+                        tournament_id, event_id, force=True)
+                    st.session_state.pop(auth_key, None)
+                    status.update(label="Draw refreshed", state="complete",
+                                  expanded=False)
+                except DrawAuthError:
+                    st.session_state[auth_key] = True
+                    status.update(label="PlayTennis sign-in required",
+                                  state="error", expanded=False)
+                except Exception as e:
+                    status.update(label="Draw refresh failed", state="error",
+                                  expanded=False)
+                    st.error(f"Could not refresh draw: {e}")
+            data = st.session_state.get(data_key)
 
     if data.get("cached_at"):
         st.caption(f"Cached draw from {data['cached_at']}. Use **Refresh draw** "
